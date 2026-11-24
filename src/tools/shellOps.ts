@@ -1132,22 +1132,36 @@ export async function killProcess(
   };
 }
 
+// Full process recovery must scan encrypted historical receipts at startup.
+// Avoid re-reading thousands of terminal records every five seconds when
+// nothing changed: observe a cheap directory timestamp and active PIDs, with
+// a bounded periodic rescan in case filesystem timestamps are unreliable.
+let monitoredActivePids: number[] = [];
+let lastProcessReconciliationAt = 0;
+let lastProcessJournalMtimeMs: number | null = null;
+let processMonitorScan: Promise<void> | null = null;
+let processMonitorTimer: NodeJS.Timeout | null = null;
+const processMonitorFullScanMs = 60_000;
+
 export async function reconcilePersistentProcesses() {
   const records = await listManagedProcesses();
   let running = 0;
   let recovered = 0;
   let lost = 0;
+  const livePids: number[] = [];
 
   for (const record of records) {
     const before = record.status;
     const next = await reconcileRecord(record);
     if (next.status === "running" || next.status === "terminating") {
       running += 1;
+      livePids.push(next.pid);
       if (next.recoveredAfterRestart) recovered += 1;
     } else if (before === "running" && next.status === "lost") {
       lost += 1;
     }
   }
+  monitoredActivePids = livePids;
 
   return {
     records: records.length,
@@ -1164,16 +1178,43 @@ export function startPersistentProcessMonitor() {
     ? Math.min(Math.max(Math.trunc(configured), 1_000), 60_000)
     : 5_000;
 
-  void reconcilePersistentProcesses().catch((error) => {
-    console.error("AgentOS process recovery failed:", error);
-  });
+  if (!processMonitorTimer) {
+    const tick = () => {
+      if (processMonitorScan) return;
+      const pending = (async () => {
+        // Check the directory *before* scanning so concurrent writes occurring
+        // during the full scan remain visible at the next poll.
+        const directory = getProcessStorageInfo().directory;
+        const stat = await fs.stat(directory).catch(() => null);
+        const journalMtimeMs = stat?.mtimeMs ?? null;
+        const journalChanged =
+          lastProcessJournalMtimeMs === null ||
+          journalMtimeMs === null ||
+          journalMtimeMs !== lastProcessJournalMtimeMs;
+        const knownPidExited = monitoredActivePids.some((pid) => !pidAlive(pid));
+        if (
+          !journalChanged && !knownPidExited &&
+          Date.now() - lastProcessReconciliationAt < processMonitorFullScanMs
+        ) return;
+        await reconcilePersistentProcesses();
+        lastProcessJournalMtimeMs = journalMtimeMs;
+        lastProcessReconciliationAt = Date.now();
+      })()
+        .catch((error) => {
+          // Failed recovery must be retried, never treated as a clean census.
+          lastProcessJournalMtimeMs = null;
+          console.error("AgentOS process monitor failed:", error);
+        })
+        .finally(() => {
+          if (processMonitorScan === pending) processMonitorScan = null;
+        });
+      processMonitorScan = pending;
+    };
 
-  const timer = setInterval(() => {
-    void reconcilePersistentProcesses().catch((error) => {
-      console.error("AgentOS process monitor failed:", error);
-    });
-  }, pollMs);
-  timer.unref();
+    tick();
+    processMonitorTimer = setInterval(tick, pollMs);
+    processMonitorTimer.unref();
+  }
 
   return {
     pollMs,
