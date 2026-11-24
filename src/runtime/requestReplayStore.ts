@@ -538,16 +538,51 @@ async function withRecordLock<T>(
   }
 }
 
-async function currentRecordCounts(): Promise<{
+type ReplayRecordCounts = {
   liveRecords: number;
   tombstones: number;
-}> {
+};
+
+// One large replay directory can contain tens of thousands of protected
+// tombstones. Concurrent reservations should not each allocate and scan the
+// full directory listing. Do not cache completed scans: future requests and
+// other Runtime processes must still observe newly committed receipts.
+let recordCountScanInFlight: Promise<ReplayRecordCounts> | null = null;
+
+async function scanRecordCounts(): Promise<ReplayRecordCounts> {
   await ensureDir();
   const names = await fs.readdir(replayDir());
-  return {
-    liveRecords: names.filter((name) => name.endsWith(".state")).length,
-    tombstones: names.filter((name) => name.endsWith(".tombstone")).length,
-  };
+  let liveRecords = 0;
+  let tombstones = 0;
+  for (const name of names) {
+    if (name.endsWith(".state")) liveRecords++;
+    else if (name.endsWith(".tombstone")) tombstones++;
+  }
+  return { liveRecords, tombstones };
+}
+
+async function currentRecordCounts(): Promise<ReplayRecordCounts> {
+  if (recordCountScanInFlight) {
+    const counts = await recordCountScanInFlight;
+    // Sharing a census must never weaken the near-capacity admission check.
+    // A caller close to either limit performs its own fresh directory scan.
+    if (
+      counts.liveRecords >= maxRecords() - 128 ||
+      counts.tombstones >= maxTombstones() - 128
+    ) {
+      return await scanRecordCounts();
+    }
+    return counts;
+  }
+  const pending = scanRecordCounts();
+  recordCountScanInFlight = pending;
+  try {
+    return await pending;
+  } finally {
+    if (recordCountScanInFlight === pending) {
+      recordCountScanInFlight = null;
+    }
+  }
 }
 
 function validateInput(input: RuntimeRequestReplayInput): void {
