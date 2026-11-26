@@ -1,3 +1,5 @@
+import fs from "node:fs/promises";
+import { runtimeStatePath } from "./runtimePaths.js";
 import {
   listManagedProcesses,
   type ManagedProcessRecord,
@@ -99,21 +101,50 @@ export function managedProcessAdmissionWaitMs(): number {
 const active = new Map<string, ActivePermit>();
 const pending = new Map<string, PendingPermit>();
 
-// Process records change when managed jobs exit. Revalidate admission state:
-// a permanent snapshot can count exited jobs against capacity indefinitely.
-const recoveredSnapshotTtlMs = 5_000;
+// Historical encrypted process receipts can exceed 4,000 records. A full
+// directory/decrypt scan at every five-second TTL creates latency even when
+// no managed process is alive. Empty snapshots are safe to retain longer only
+// while the directory identity/change stamp is unchanged; creation of a new
+// process record invalidates the snapshot immediately. With live recovered
+// records, keep the original five-second refresh to observe terminal writes
+// to existing files (directory mtime does not change on file overwrite).
+const recoveredActiveSnapshotTtlMs = 5_000;
+const recoveredEmptySnapshotTtlMs = 60_000;
 let recoveredSnapshot: ManagedProcessRecord[] | null = null;
 let recoveredSnapshotAt = 0;
+let recoveredSnapshotJournalStamp: string | null = null;
 let recoveredSnapshotPromise: Promise<ManagedProcessRecord[]> | null = null;
+
+async function processJournalStamp(): Promise<string | null> {
+  const directory = process.env.PROCESS_STATE_DIR?.trim() ||
+    runtimeStatePath("processes");
+  try {
+    const stat = await fs.stat(directory);
+    // chmod by the encrypted store updates ctime without changing records.
+    // Directory mtime still changes when records are created or removed.
+    return `${stat.dev}:${stat.ino}:${stat.mtimeMs}`;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    // A broken or inaccessible journal must not be mistaken for empty state.
+    throw error;
+  }
+}
 
 export function releaseShellConcurrencyPermit(id: string): void {
   active.delete(id);
 }
 
 async function loadRecoveredSnapshot(): Promise<ManagedProcessRecord[]> {
-  if (recoveredSnapshot && Date.now()-recoveredSnapshotAt < recoveredSnapshotTtlMs)
-    return recoveredSnapshot;
   if (recoveredSnapshotPromise) return await recoveredSnapshotPromise;
+  const stampBefore = await processJournalStamp();
+  const ttl = recoveredSnapshot?.length
+    ? recoveredActiveSnapshotTtlMs
+    : recoveredEmptySnapshotTtlMs;
+  if (recoveredSnapshot &&
+      recoveredSnapshotJournalStamp === stampBefore &&
+      Date.now() - recoveredSnapshotAt < ttl) {
+    return recoveredSnapshot;
+  }
 
   recoveredSnapshotPromise = listManagedProcesses()
     .then((records) =>
@@ -125,6 +156,7 @@ async function loadRecoveredSnapshot(): Promise<ManagedProcessRecord[]> {
     .then((records) => {
       recoveredSnapshot = records;
       recoveredSnapshotAt = Date.now();
+      recoveredSnapshotJournalStamp = stampBefore;
       return records;
     })
     .finally(() => {

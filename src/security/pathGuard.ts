@@ -56,52 +56,64 @@ function assertNotRuntimeProcessState(candidate: string): void {
   }
 }
 
-async function realConfiguredRoots(): Promise<string[]> {
+// Resolve only roots relevant to the requested path first. An unreachable NAS
+// root must never stall an unrelated local file operation. For symlinks whose
+// real destination is authorized through a different configured root, retain
+// the original semantics by falling back to the remaining roots.
+async function realRoots(roots: string[]): Promise<string[]> {
+  const resolved: string[] = [];
+  for (const root of roots) {
+    try {
+      resolved.push(await fs.realpath(root));
+    } catch {
+      // Missing roots must not authorize access; other roots may be valid.
+    }
+  }
+  return resolved;
+}
+
+function pathRoots(requested: string): { near: string[]; other: string[] } {
   const roots = effectiveRoots();
   if (roots.length === 0) {
     throw new Error(
       "No ALLOWED_DIRECTORIES or runtime-owned staging roots are configured. Refusing filesystem access.",
     );
   }
-
-  const resolved: string[] = [];
-  for (const root of roots) {
-    try {
-      resolved.push(await fs.realpath(root));
-    } catch {
-      // Ignore missing configured roots; another configured root may still be valid.
-    }
-  }
-
-  if (resolved.length === 0) {
-    throw new Error("None of the configured ALLOWED_DIRECTORIES exist.");
-  }
-  return resolved;
+  return {
+    near: roots.filter((root) => isWithin(root, requested)),
+    other: roots.filter((root) => !isWithin(root, requested)),
+  };
 }
 
 export async function assertAllowedExistingPath(inputPath: string): Promise<string> {
-  const roots = await realConfiguredRoots();
   const requested = path.resolve(inputPath);
-
   let realRequested: string;
   try {
     realRequested = await fs.realpath(requested);
   } catch {
     throw new Error("Path does not exist.");
   }
-
-  if (roots.some((root) => isWithin(root, realRequested))) {
+  const { near, other } = pathRoots(requested);
+  const matching = await realRoots(near);
+  if (matching.some((root) => isWithin(root, realRequested))) {
     assertNotRuntimeProcessState(realRequested);
     return realRequested;
   }
 
+  // Only an unusual symlink/alias or unauthorized path needs this slow path.
+  const remaining = await realRoots(other);
+  if (remaining.some((root) => isWithin(root, realRequested))) {
+    assertNotRuntimeProcessState(realRequested);
+    return realRequested;
+  }
+  if (matching.length === 0 && remaining.length === 0) {
+    throw new Error("None of the configured ALLOWED_DIRECTORIES exist.");
+  }
   throw new Error("Access denied: path is outside ALLOWED_DIRECTORIES.");
 }
 
 export async function assertAllowedTargetPath(inputPath: string): Promise<string> {
-  const roots = await realConfiguredRoots();
   const requested = path.resolve(inputPath);
-
   let exists = false;
   try {
     await fs.lstat(requested);
@@ -111,16 +123,23 @@ export async function assertAllowedTargetPath(inputPath: string): Promise<string
   }
 
   // Existing targets must resolve inside an allowed root, including symlinks.
-  if (exists) {
-    return await assertAllowedExistingPath(requested);
-  }
+  if (exists) return await assertAllowedExistingPath(requested);
+
+  const { near, other } = pathRoots(requested);
+  const matching = await realRoots(near);
+  let remaining: string[] | null = null;
 
   // For a new path, validate the nearest existing ancestor after resolving symlinks.
   let ancestor = path.dirname(requested);
   while (true) {
     try {
       const realAncestor = await fs.realpath(ancestor);
-      if (!roots.some((root) => isWithin(root, realAncestor))) {
+      let authorized = matching.some((root) => isWithin(root, realAncestor));
+      if (!authorized) {
+        remaining ??= await realRoots(other);
+        authorized = remaining.some((root) => isWithin(root, realAncestor));
+      }
+      if (!authorized) {
         throw new Error("Access denied: target parent is outside ALLOWED_DIRECTORIES.");
       }
 
