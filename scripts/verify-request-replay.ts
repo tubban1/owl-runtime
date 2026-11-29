@@ -407,6 +407,39 @@ try {
     fs.readdir = originalReaddir;
   }
 
+  // The census cache must never bypass a deliberately tiny capacity limit.
+  const capacityDir = path.join(scratch, "capacity-cached", "replay");
+  process.env.RUNTIME_REQUEST_REPLAY_DIR = capacityDir;
+  process.env.RUNTIME_REQUEST_REPLAY_KEY_PATH = path.join(scratch, "capacity-cached", "replay.key");
+  process.env.RUNTIME_REQUEST_REPLAY_MAX_RECORDS = "3";
+  for (let index = 0; index < 3; index++) {
+    const created = await withRuntimeRequestReplay(
+      {sessionId:"replay:capacity-cached", idempotencyKey:`key-${index}`,
+       method:"tasks.create", params:{index}, requestId:`capacity:${index}`},
+      async()=>({index}),
+    );
+    assert.equal(created.result.index,index);
+  }
+  await assert.rejects(
+    ()=>withRuntimeRequestReplay(
+      {sessionId:"replay:capacity-cached",idempotencyKey:"key-3",
+       method:"tasks.create",params:{index:3},requestId:"capacity:3"},
+      async()=>({index:3}),
+    ),
+    /IDEMPOTENCY_STORE_CAPACITY_EXCEEDED/,
+  );
+  const capacityFiles = await fs.readdir(capacityDir);
+  assert.equal(capacityFiles.filter(name=>name.endsWith(".state")).length,3);
+  // A new state root cannot inherit the previous root's cached count.
+  process.env.RUNTIME_REQUEST_REPLAY_DIR = path.join(scratch,"new-root","replay");
+  process.env.RUNTIME_REQUEST_REPLAY_KEY_PATH = path.join(scratch,"new-root","replay.key");
+  const independent=await withRuntimeRequestReplay(
+    {sessionId:"replay:new-root",idempotencyKey:"new-key",
+     method:"tasks.create",params:{},requestId:"new-root:0"},
+    async()=>({independent:true}),
+  );
+  assert.equal(independent.result.independent,true);
+
   console.log(
     JSON.stringify(
       {

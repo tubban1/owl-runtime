@@ -458,6 +458,9 @@ async function writeRecord(record: RuntimeRequestReplayRecord): Promise<void> {
     await fs.rename(temp, target);
     await fs.chmod(target, 0o600).catch(() => undefined);
     await fs.rm(staleTarget, { force: true }).catch(() => undefined);
+    // Moving a terminal state to its permanent tombstone changes both
+    // capacity categories; do not reuse the previous snapshot.
+    if (parsed.state === "expired") recordCountCache = null;
   } finally {
     await fs.rm(temp, { force: true }).catch(() => undefined);
   }
@@ -543,11 +546,22 @@ type ReplayRecordCounts = {
   tombstones: number;
 };
 
-// One large replay directory can contain tens of thousands of protected
-// tombstones. Concurrent reservations should not each allocate and scan the
-// full directory listing. Do not cache completed scans: future requests and
-// other Runtime processes must still observe newly committed receipts.
+// The replay directory can contain tens of thousands of protected tombstones.
+// A full scan is necessary for capacity enforcement near the configured
+// limit, but repeating the same 61k-directory census for every low-volume
+// reservation costs hundreds of milliseconds. Cache only well below either
+// hard limit for a short, bounded window. Track every local reservation while
+// the census is cached. At any near-capacity boundary a fresh scan is required.
 let recordCountScanInFlight: Promise<ReplayRecordCounts> | null = null;
+let recordCountCache: {
+  directory: string;
+  atMs: number;
+  counts: ReplayRecordCounts;
+  addedLiveRecords: number;
+} | null = null;
+const RECORD_COUNT_CACHE_MS = 750;
+const RECORD_COUNT_CAPACITY_HEADROOM = 2_048;
+const RECORD_COUNT_MAX_LOCAL_ADDITIONS = 256;
 
 async function scanRecordCounts(): Promise<ReplayRecordCounts> {
   await ensureDir();
@@ -561,28 +575,57 @@ async function scanRecordCounts(): Promise<ReplayRecordCounts> {
   return { liveRecords, tombstones };
 }
 
+function farFromCapacity(counts: ReplayRecordCounts): boolean {
+  // Tests and constrained installations can configure limits much smaller
+  // than the production default; never disable coalescing for an empty
+  // 1,000-record ledger by subtracting a fixed 2,048-record cushion.
+  const liveLimit = maxRecords();
+  const tombstoneLimit = maxTombstones();
+  const headroom = (limit: number) => Math.min(
+    RECORD_COUNT_CAPACITY_HEADROOM, Math.max(1, Math.floor(limit / 10)),
+  );
+  return (
+    counts.liveRecords < liveLimit - headroom(liveLimit) &&
+    counts.tombstones < tombstoneLimit - headroom(tombstoneLimit)
+  );
+}
+
+function cachedCounts(nowMs: number): ReplayRecordCounts | null {
+  const c = recordCountCache;
+  if (!c || c.directory!==replayDir() ||
+      nowMs-c.atMs >= RECORD_COUNT_CACHE_MS ||
+      c.addedLiveRecords >= RECORD_COUNT_MAX_LOCAL_ADDITIONS) return null;
+  const result = {
+    liveRecords: c.counts.liveRecords + c.addedLiveRecords,
+    tombstones: c.counts.tombstones,
+  };
+  return farFromCapacity(result) ? result : null;
+}
+
 async function currentRecordCounts(): Promise<ReplayRecordCounts> {
+  const recent = cachedCounts(Date.now());
+  if (recent) return recent;
   if (recordCountScanInFlight) {
     const counts = await recordCountScanInFlight;
-    // Sharing a census must never weaken the near-capacity admission check.
-    // A caller close to either limit performs its own fresh directory scan.
-    if (
-      counts.liveRecords >= maxRecords() - 128 ||
-      counts.tombstones >= maxTombstones() - 128
-    ) {
-      return await scanRecordCounts();
-    }
-    return counts;
+    // Never share a stale census when the ledger approaches capacity.
+    if (!farFromCapacity(counts)) return await scanRecordCounts();
+    return cachedCounts(Date.now()) ?? counts;
   }
   const pending = scanRecordCounts();
   recordCountScanInFlight = pending;
   try {
-    return await pending;
+    const counts = await pending;
+    recordCountCache = {
+      directory: replayDir(), atMs: Date.now(), counts, addedLiveRecords: 0,
+    };
+    return counts;
   } finally {
-    if (recordCountScanInFlight === pending) {
-      recordCountScanInFlight = null;
-    }
+    if (recordCountScanInFlight === pending) recordCountScanInFlight = null;
   }
+}
+
+function noteNewReplayReservation(): void {
+  if (recordCountCache) recordCountCache.addedLiveRecords++;
 }
 
 function validateInput(input: RuntimeRequestReplayInput): void {
@@ -907,6 +950,7 @@ async function reserve(
         acceptedAt: now,
         updatedAt: now,
       });
+      noteNewReplayReservation();
       return {
         kind: "execute" as const,
         originalRequestId: input.requestId,
