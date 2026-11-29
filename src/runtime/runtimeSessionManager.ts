@@ -102,13 +102,29 @@ export class RuntimeSessionManager {
 
   beginCall(id: string, metadata: RuntimeSessionMetadata = {}) {
     this.prune();
-    this.sessions.get(id) ?? this.register(id, metadata);
-    const live = this.sessions.get(id)!;
+    let live = this.sessions.get(id);
+    if (!live) {
+      const now = this.isoNow();
+      // A new transient connection must become active before capacity pruning.
+      // register() could otherwise evict the just-created idle session when
+      // all existing sessions are pinned by active calls.
+      live = {
+        id,
+        kind: metadata.kind ?? "durable",
+        connectedAt: now,
+        lastActivityAt: now,
+        activeCalls: 0,
+        totalCalls: 0,
+      };
+      this.sessions.set(id, live);
+    }
     live.lastActivityAt = this.isoNow();
     live.disconnectedAt = undefined;
     live.activeCalls += 1;
     live.totalCalls += 1;
     this.applyMetadata(live, metadata);
+    // Active calls remain pinned even under temporary capacity pressure.
+    this.prune();
     return { ...live };
   }
 
