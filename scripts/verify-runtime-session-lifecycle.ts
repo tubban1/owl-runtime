@@ -51,6 +51,28 @@ summary = manager.summary();
 assert.ok(summary.knownSessions <= 8);
 assert.equal(summary.durableSessions, 1);
 
+// Regression: with all retained sessions pinned by active calls, the
+// incoming transient session must not be evicted before beginCall updates it.
+// Previously register() called prune() while the new entry still had 0 active
+// calls, removing that entry and triggering "Cannot set properties of
+// undefined (setting lastActivityAt)" on the very next line of beginCall.
+const busy = new RuntimeSessionManager({
+  now: () => now,
+  maxKnownSessions: 8,
+});
+for (let i = 0; i < 8; i += 1) {
+  busy.beginCall(`durable-active-${i}`, { kind: "durable" });
+}
+const additional = busy.beginCall("new-transient-over-capacity", {
+  kind: "transient",
+  ownerSource: "mcp-transport",
+});
+assert.equal(additional.activeCalls, 1);
+assert.equal(busy.status("new-transient-over-capacity")?.activeCalls, 1);
+busy.endCall("new-transient-over-capacity");
+for (let i = 0; i < 8; i += 1) busy.endCall(`durable-active-${i}`);
+assert.ok(busy.summary().knownSessions <= 8);
+
 console.log(
   JSON.stringify(
     {

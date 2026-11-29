@@ -367,6 +367,79 @@ try {
     /IDEMPOTENCY_STORE_CORRUPT/,
   );
 
+  // Concurrent distinct-key reservations should share one census of the
+  // protected replay directory, not repeat the (potentially 60k-file) scan.
+  const censusDir = path.join(scratch, "parallel-census", "replay");
+  process.env.RUNTIME_REQUEST_REPLAY_DIR = censusDir;
+  process.env.RUNTIME_REQUEST_REPLAY_KEY_PATH = path.join(
+    scratch,
+    "parallel-census",
+    "replay.key",
+  );
+  process.env.RUNTIME_REQUEST_REPLAY_MAX_RECORDS = "1000";
+  process.env.RUNTIME_REQUEST_REPLAY_MAX_TOMBSTONES = "100000";
+  await fs.mkdir(censusDir, { recursive: true });
+  const originalReaddir = fs.readdir;
+  let censusScans = 0;
+  fs.readdir = (async (...args: Parameters<typeof fs.readdir>) => {
+    if (String(args[0]) === censusDir) censusScans += 1;
+    return originalReaddir(...args);
+  }) as typeof fs.readdir;
+  try {
+    const reservations = await Promise.all(
+      Array.from({ length: 24 }, (_, index) =>
+        withRuntimeRequestReplay(
+          {
+            sessionId: "replay:concurrent-census",
+            idempotencyKey: `key-${index}`,
+            method: "tasks.create",
+            params: { index },
+            requestId: `concurrent-census:${index}`,
+          },
+          async () => ({ index }),
+        ),
+      ),
+    );
+    assert.equal(reservations.length, 24);
+    assert.equal(new Set(reservations.map((item) => item.result.index)).size, 24);
+    assert.ok(censusScans <= 4, `Concurrent census repeated ${censusScans} times.`);
+  } finally {
+    fs.readdir = originalReaddir;
+  }
+
+  // The census cache must never bypass a deliberately tiny capacity limit.
+  const capacityDir = path.join(scratch, "capacity-cached", "replay");
+  process.env.RUNTIME_REQUEST_REPLAY_DIR = capacityDir;
+  process.env.RUNTIME_REQUEST_REPLAY_KEY_PATH = path.join(scratch, "capacity-cached", "replay.key");
+  process.env.RUNTIME_REQUEST_REPLAY_MAX_RECORDS = "3";
+  for (let index = 0; index < 3; index++) {
+    const created = await withRuntimeRequestReplay(
+      {sessionId:"replay:capacity-cached", idempotencyKey:`key-${index}`,
+       method:"tasks.create", params:{index}, requestId:`capacity:${index}`},
+      async()=>({index}),
+    );
+    assert.equal(created.result.index,index);
+  }
+  await assert.rejects(
+    ()=>withRuntimeRequestReplay(
+      {sessionId:"replay:capacity-cached",idempotencyKey:"key-3",
+       method:"tasks.create",params:{index:3},requestId:"capacity:3"},
+      async()=>({index:3}),
+    ),
+    /IDEMPOTENCY_STORE_CAPACITY_EXCEEDED/,
+  );
+  const capacityFiles = await fs.readdir(capacityDir);
+  assert.equal(capacityFiles.filter(name=>name.endsWith(".state")).length,3);
+  // A new state root cannot inherit the previous root's cached count.
+  process.env.RUNTIME_REQUEST_REPLAY_DIR = path.join(scratch,"new-root","replay");
+  process.env.RUNTIME_REQUEST_REPLAY_KEY_PATH = path.join(scratch,"new-root","replay.key");
+  const independent=await withRuntimeRequestReplay(
+    {sessionId:"replay:new-root",idempotencyKey:"new-key",
+     method:"tasks.create",params:{},requestId:"new-root:0"},
+    async()=>({independent:true}),
+  );
+  assert.equal(independent.result.independent,true);
+
   console.log(
     JSON.stringify(
       {
@@ -382,6 +455,7 @@ try {
         responseLossCrossProcessReplay: true,
         deadOwnerBecomesUncertain: true,
         corruptLedgerFailClosed: true,
+        concurrentReplayCensusCoalesced: true,
       },
       null,
       2,
