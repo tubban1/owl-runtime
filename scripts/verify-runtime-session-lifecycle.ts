@@ -73,6 +73,26 @@ busy.endCall("new-transient-over-capacity");
 for (let i = 0; i < 8; i += 1) busy.endCall(`durable-active-${i}`);
 assert.ok(busy.summary().knownSessions <= 8);
 
+// Regression: durable Cloud owners are not immortal. Repeated stateless
+// owners must not grow the diagnostic session ledger beyond its hard cap.
+const capped = new RuntimeSessionManager({now:()=>now,maxKnownSessions:8});
+for (let i=0;i<549;i++){
+  capped.beginCall(`remote-cloud-owner-${i}`,{kind:"durable",ownerSource:"cloud"});
+  capped.endCall(`remote-cloud-owner-${i}`);
+  now+=1;
+}
+assert.equal(capped.summary().knownSessions,8);
+assert.equal(capped.status("remote-cloud-owner-548")?.kind,"durable");
+assert.equal(capped.status("remote-cloud-owner-0"),null);
+// Keep an actively executing call even if every other slot is occupied.
+const capActive = new RuntimeSessionManager({now:()=>now,maxKnownSessions:8});
+for(let i=0;i<8;i++)capActive.beginCall(`live-${i}`,{kind:"durable"});
+const ninth=capActive.beginCall("live-8",{kind:"durable"});
+assert.equal(ninth.activeCalls,1);
+assert.equal(capActive.summary().activeCalls,9);
+for(let i=0;i<9;i++)capActive.endCall(`live-${i}`);
+assert.equal(capActive.summary().knownSessions,8);
+
 console.log(
   JSON.stringify(
     {
