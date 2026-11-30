@@ -173,15 +173,19 @@ export class RuntimeSessionManager {
 
     if (this.sessions.size <= this.maxKnownSessions) return;
 
+    // This ledger is diagnostic metadata, not a session authorization store.
+    // Retaining every idle "durable" owner forever allows one Cloud request
+    // per owner to grow the ledger beyond maxKnownSessions (549/256 observed)
+    // and formerly caused newly registered callers to be evicted mid-call.
+    // Prefer closed/transient records, then the oldest idle durable record;
+    // NEVER evict a call that is still executing.
+    const removalPriority = (state: RuntimeSessionState) =>
+      state.disconnectedAt ? 0 : state.kind === "transient" ? 1 : 2;
     const removable = [...this.sessions.values()]
-      .filter(
-        (state) =>
-          state.activeCalls === 0 &&
-          (state.disconnectedAt || state.kind === "transient"),
-      )
-      .sort(
-        (a, b) =>
-          Date.parse(a.lastActivityAt) - Date.parse(b.lastActivityAt),
+      .filter(state => state.activeCalls === 0)
+      .sort((a, b) =>
+        removalPriority(a) - removalPriority(b) ||
+        Date.parse(a.lastActivityAt) - Date.parse(b.lastActivityAt),
       );
 
     let excess = this.sessions.size - this.maxKnownSessions;
