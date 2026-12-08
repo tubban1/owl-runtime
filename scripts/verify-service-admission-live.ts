@@ -21,7 +21,7 @@ try{
   const ports=[await port(),await port()];
   assert.notEqual(ports[0],ports[1]);
   const python=process.platform==="win32"?"python":"python3";
-  for(const p of ports){const record=await withExecutionContext(a,()=>startProcess(python+" -m http.server "+p+" --bind 127.0.0.1",workspace,"read"));owned.push(record);assert.equal(record.resourceLane,"service");assert.match(await fetchReady(p),/version 1/);}
+  for(const p of ports){const record=await withExecutionContext(a,()=>startProcess(python+" -m http.server "+p+" --bind 127.0.0.1",workspace,"read"));owned.push(record);assert.equal(record.resourceLane,"service");try{assert.match(await fetchReady(p),/version 1/);}catch(error){const output=await withExecutionContext(a,()=>getProcessOutput(record.processId,2000));throw new Error("Service readiness failed: "+JSON.stringify({status:output.status,exitCode:output.exitCode,stderr:output.stderr}),{cause:error});}}
   const started=Date.now();
   const short=await withExecutionContext(a,()=>executeCommand("node --version",workspace,5000));
   assert.equal(short.exitCode,0);
