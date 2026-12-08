@@ -142,6 +142,7 @@ function errorCode(error: unknown, message: string): string {
   if (error instanceof z.ZodError) return "INVALID_REQUEST";
   return (
     prefixedCode ??
+    (typeof (error as {code?:unknown})?.code==="string" ? (error as {code:string}).code : undefined) ??
     (error instanceof Error
       ? error.name || "RUNTIME_ERROR"
       : "RUNTIME_ERROR")

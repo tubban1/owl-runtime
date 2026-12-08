@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { configuredRoots } from "../security/pathGuard.js";
+import { configuredRoots,assertAllowedExistingPath,assertAllowedTargetPath } from "../security/pathGuard.js";
+import {resolveShareAuthorization} from "../security/shareBinding.js";
 
 export type WorkspaceAccessMode = "read" | "write";
 
@@ -16,7 +17,8 @@ async function nearestExistingPath(input: string): Promise<string> {
     try {
       const stat = await fs.stat(current);
       return stat.isDirectory() ? current : path.dirname(current);
-    } catch {
+    } catch(error) {
+      if((error as NodeJS.ErrnoException).code!=="ENOENT"&&(error as NodeJS.ErrnoException).code!=="ENOTDIR")throw error;
       const parent = path.dirname(current);
       if (parent === current) return current;
       current = parent;
@@ -77,13 +79,11 @@ function inside(child: string, parent: string): boolean {
 
 async function closestAllowedRoot(candidate: string): Promise<string | null> {
   const absolute = path.resolve(candidate);
-  const roots = await Promise.all(
-    configuredRoots().map(async (root) => ({
-      configured: path.resolve(root),
-      real: await fs.realpath(root).catch(() => path.resolve(root)),
-    })),
-  );
-
+  const auth=await resolveShareAuthorization(absolute,configuredRoots());
+  const configured=auth.roots;
+  const near=configured.filter(root=>inside(absolute,root));
+  const resolve=async(roots:string[])=>Promise.all(roots.map(async root=>({configured:path.resolve(root),real:await fs.realpath(root).catch(()=>path.resolve(root))})));
+  const roots=await resolve(near.length?near:configured);
   const matches = roots.filter(
     ({ configured, real }) =>
       inside(absolute, configured) || inside(absolute, real),
@@ -97,13 +97,13 @@ export async function resolveWorkspace(
   candidate: string,
   options: { requireProjectRoot?: boolean } = {},
 ): Promise<string> {
-  const absolute = path.resolve(candidate);
+  const absolute = (await resolveShareAuthorization(candidate,configuredRoots())).requested;
   const gitRoot = await detectGitRoot(absolute);
   if (gitRoot) return await fs.realpath(gitRoot).catch(() => gitRoot);
 
   const allowedRoot = await closestAllowedRoot(absolute);
   if (allowedRoot) {
-    const driveWide = path.parse(allowedRoot).root === allowedRoot;
+    const driveWide = path.parse(allowedRoot).root === allowedRoot && !(process.platform==="win32"&&allowedRoot.startsWith("\\\\"));
     if (!driveWide) return allowedRoot;
     const marked = await markedProjectUnder(absolute, allowedRoot);
     if (marked) return marked;
@@ -200,7 +200,7 @@ export async function resolveActionWorkspaces(
         }
       }
     } else if (action === "fs.move" || action === "fs.copy") {
-      add(stringValue(args, "source_path"), mode, "source_path");
+      add(stringValue(args, "source_path"), action==="fs.copy"?"read":mode, "source_path");
       add(stringValue(args, "destination_path"), "write", "destination_path");
     } else {
       add(stringValue(args, "path"), mode, "path");
@@ -226,8 +226,16 @@ export async function resolveActionWorkspaces(
 
   const resolved: ResolvedWorkspace[] = [];
   for (const candidate of candidates) {
+    // Authorize before Git/marker discovery; read-many preserves per-item errors.
+    let candidatePath=candidate.path;
+    if(action.startsWith("fs.")){
+      try{
+        candidatePath= candidate.mode==="write"
+          ?await assertAllowedTargetPath(candidate.path):await assertAllowedExistingPath(candidate.path);
+      }catch(error){if(action==="fs.read_many")continue;throw error;}
+    }
     resolved.push({
-      workspace: await resolveWorkspace(candidate.path, {
+      workspace: await resolveWorkspace(candidatePath, {
         requireProjectRoot: candidate.mode === "write",
       }),
       mode: candidate.mode,

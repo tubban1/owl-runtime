@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { browserProvider } from "../providers/browserProvider.js";
 import { desktopProvider } from "../providers/desktopProvider.js";
 import { getFileInfo } from "../tools/fileOps.js";
+import {fileDigest} from "../tools/filesystemCommit.js";
 import { gitDiff, gitLog, gitStatus } from "../tools/gitOps.js";
 import { observeProcess } from "../tools/shellOps.js";
 import { inspectMockPublish } from "../providers/publishMockProvider.js";
@@ -43,7 +44,7 @@ function sha256Bytes(value: Uint8Array): string {
 }
 
 async function fileSha256(filePath: string): Promise<string> {
-  return sha256Bytes(await fs.readFile(filePath));
+  return await fileDigest(filePath);
 }
 
 async function pathExists(filePath: string): Promise<boolean> {
@@ -141,7 +142,7 @@ async function observeFileMutation(
   ];
 
   if (info.type === "file") {
-    const digest = await fileSha256(target);
+    const digest = await fileSha256(info.path);
     targetData.sha256 = digest;
     evidence.push({
       kind: "file_content",
@@ -160,7 +161,7 @@ async function observeFileMutation(
         const sourceInfo = await getFileInfo(source);
         Object.assign(sourceData, sourceInfo);
         if (sourceInfo.type === "file") {
-          sourceData.sha256 = await fileSha256(source);
+          sourceData.sha256 = await fileSha256(sourceInfo.path);
         }
       }
       targetData.source = sourceData;
@@ -213,7 +214,7 @@ async function observeBatchEdit(
     seen.add(filePath);
 
     const info = await getFileInfo(filePath);
-    const digest = info.type === "file" ? await fileSha256(filePath) : undefined;
+    const digest = info.type === "file" ? await fileSha256(info.path) : undefined;
     const expectedDigest =
       expectedByPath.get(info.path) ?? expectedByPath.get(filePath);
     files.push({

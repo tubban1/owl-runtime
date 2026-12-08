@@ -1,7 +1,7 @@
+import {resolveShareAuthorization,assertBinding,type ResolvedAuthorization} from "./shareBinding.js";
 import { storageLayout } from "../storage/storageFoundation.js";
 import path from "node:path";
 import fs from "node:fs/promises";
-import os from "node:os";
 import { runtimeStatePath } from "../runtime/runtimePaths.js";
 
 export function configuredRoots(): string[] {
@@ -40,6 +40,7 @@ function isWithin(root: string, candidate: string): boolean {
 // workspace also contains a Runtime state directory. This does not claim
 // to sandbox explicit shell commands, which have their own permission gate.
 function assertNotRuntimeProcessState(candidate: string): void {
+  if(candidate.split(path.sep).some(part=>part.startsWith(".owl-fs-lock-")))throw new Error("Access denied: internal filesystem recovery lock.");
   const processRoot = path.resolve(
     process.env.PROCESS_STATE_DIR?.trim() || runtimeStatePath("processes"),
   );
@@ -60,20 +61,20 @@ function assertNotRuntimeProcessState(candidate: string): void {
 // root must never stall an unrelated local file operation. For symlinks whose
 // real destination is authorized through a different configured root, retain
 // the original semantics by falling back to the remaining roots.
-async function realRoots(roots: string[]): Promise<string[]> {
+async function realRoots(roots: string[],strict=false): Promise<string[]> {
   const resolved: string[] = [];
   for (const root of roots) {
     try {
       resolved.push(await fs.realpath(root));
-    } catch {
+    } catch(error) {
+      if(strict&&(error as NodeJS.ErrnoException).code!=="ENOENT")throw error;
       // Missing roots must not authorize access; other roots may be valid.
     }
   }
   return resolved;
 }
 
-function pathRoots(requested: string): { near: string[]; other: string[] } {
-  const roots = effectiveRoots();
+function pathRoots(requested: string,roots=effectiveRoots()): { near: string[]; other: string[] } {
   if (roots.length === 0) {
     throw new Error(
       "No ALLOWED_DIRECTORIES or runtime-owned staging roots are configured. Refusing filesystem access.",
@@ -86,16 +87,21 @@ function pathRoots(requested: string): { near: string[]; other: string[] } {
 }
 
 export async function assertAllowedExistingPath(inputPath: string): Promise<string> {
-  const requested = path.resolve(inputPath);
+  return assertExisting(await resolveShareAuthorization(inputPath,effectiveRoots()));
+}
+async function assertExisting(auth:ResolvedAuthorization):Promise<string>{
+  const requested=auth.requested;
   let realRequested: string;
   try {
     realRequested = await fs.realpath(requested);
-  } catch {
-    throw new Error("Path does not exist.");
+  } catch (error) {
+    if((error as NodeJS.ErrnoException).code==="ENOENT")throw Object.assign(new Error("Path does not exist."),{code:"ENOENT"});
+    throw error;
   }
-  const { near, other } = pathRoots(requested);
-  const matching = await realRoots(near);
+  const { near, other } = pathRoots(requested,auth.roots);
+  const matching = await realRoots(near,true);
   if (matching.some((root) => isWithin(root, realRequested))) {
+    assertBinding(auth,realRequested);
     assertNotRuntimeProcessState(realRequested);
     return realRequested;
   }
@@ -103,6 +109,7 @@ export async function assertAllowedExistingPath(inputPath: string): Promise<stri
   // Only an unusual symlink/alias or unauthorized path needs this slow path.
   const remaining = await realRoots(other);
   if (remaining.some((root) => isWithin(root, realRequested))) {
+    assertBinding(auth,realRequested);
     assertNotRuntimeProcessState(realRequested);
     return realRequested;
   }
@@ -113,20 +120,22 @@ export async function assertAllowedExistingPath(inputPath: string): Promise<stri
 }
 
 export async function assertAllowedTargetPath(inputPath: string): Promise<string> {
-  const requested = path.resolve(inputPath);
+  const auth=await resolveShareAuthorization(inputPath,effectiveRoots());
+  const requested=auth.requested;
   let exists = false;
   try {
     await fs.lstat(requested);
     exists = true;
-  } catch {
+  } catch(error) {
+    if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error;
     exists = false;
   }
 
   // Existing targets must resolve inside an allowed root, including symlinks.
-  if (exists) return await assertAllowedExistingPath(requested);
+  if (exists) return await assertExisting(auth);
 
-  const { near, other } = pathRoots(requested);
-  const matching = await realRoots(near);
+  const { near, other } = pathRoots(requested,auth.roots);
+  const matching = await realRoots(near,true);
   let remaining: string[] | null = null;
 
   // For a new path, validate the nearest existing ancestor after resolving symlinks.
@@ -149,10 +158,11 @@ export async function assertAllowedTargetPath(inputPath: string): Promise<string
       }
 
       const target = path.resolve(realAncestor, relativeTail);
+      assertBinding(auth,target);
       assertNotRuntimeProcessState(target);
       return target;
     } catch (error) {
-      if (error instanceof Error && error.message.startsWith("Access denied")) throw error;
+      if ((error as NodeJS.ErrnoException).code!=="ENOENT") throw error;
       const parent = path.dirname(ancestor);
       if (parent === ancestor) break;
       ancestor = parent;

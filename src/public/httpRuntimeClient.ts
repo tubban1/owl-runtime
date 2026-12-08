@@ -525,7 +525,7 @@ export class HttpRuntimeClient implements RuntimeClient, UserSkillRuntimeClient,
     return await this.rpc("health", request);
   }
 
-  async getDiagnostics(request: { auditLimit?: number } = {}): Promise<unknown> {
+  async getDiagnostics(request: { auditLimit?: number; auditTool?: string } = {}): Promise<unknown> {
     return await this.rpc("diagnostics.get", request);
   }
 }

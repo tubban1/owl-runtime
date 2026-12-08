@@ -5,7 +5,7 @@ import os from "node:os";
 import { createHash } from "node:crypto";
 import { envFlag } from "./security/capabilities.js";
 
-export type AuditStatus = "success" | "error";
+export type AuditStatus = "started" | "success" | "error";
 
 export interface AuditEntry {
   timestamp: string;
@@ -14,6 +14,11 @@ export interface AuditEntry {
   durationMs: number;
   args: unknown;
   error?: string;
+  execution?: {
+    operationId:string; requestIdHash:string; ownerIdHash:string; origin:string;
+    phase:string; errorCode?:string; outcomeUncertain?:boolean; recovery?:string;
+    verification?:string; strategy?:string; atomicVisibility?:boolean; failedItems?:number;
+  };
 }
 
 function auditPath(): string {
@@ -70,9 +75,19 @@ export async function appendAudit(entry: AuditEntry): Promise<void> {
 
   const filePath = auditPath();
   await fs.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.appendFile(filePath, JSON.stringify(entry) + "\n", "utf8");
+  if(entry.execution){
+    const fd=await fs.open(filePath,"a",0o600);
+    try{await fd.writeFile(JSON.stringify(entry)+"\n","utf8");await fd.sync();}finally{await fd.close();}
+  }else await fs.appendFile(filePath,JSON.stringify(entry)+"\n",{encoding:"utf8",mode:0o600});
 }
 
+const filesystemAliases:Record<string,string>={
+  list_directory:"fs.list",read_file:"fs.read",write_file:"fs.write",append_file:"fs.append",
+  edit_file:"fs.edit",batch_edit_files:"fs.batch_edit",copy_path:"fs.copy",move_path:"fs.move",
+  delete_path:"fs.delete",create_directory:"fs.mkdir",file_info:"fs.info",search_files:"fs.search",
+  list_directory_tree:"fs.tree",read_multiple_files:"fs.read_many",
+};
+export function canonicalAuditTool(tool:string){return Object.hasOwn(filesystemAliases,tool)?filesystemAliases[tool]!:tool;}
 export async function readAuditLog(limit = 50, tool?: string): Promise<AuditEntry[]> {
   const filePath = auditPath();
 
@@ -90,7 +105,7 @@ export async function readAuditLog(limit = 50, tool?: string): Promise<AuditEntr
     if (!line.trim()) continue;
     try {
       const entry = JSON.parse(line) as AuditEntry;
-      if (!tool || entry.tool === tool) parsed.push(entry);
+      if (!tool || canonicalAuditTool(entry.tool) === canonicalAuditTool(tool)) parsed.push(entry);
     } catch {
       // Ignore malformed historical lines rather than failing the tool.
     }

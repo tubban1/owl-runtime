@@ -53,7 +53,7 @@ import {
   listTransactions,
   rollbackTransaction,
 } from "../../tools/transactionOps.js";
-import { appendAudit, getAuditLogPath, readAuditLog, sanitizeAuditArgs } from "../../audit.js";
+import { appendAudit, getAuditLogPath, readAuditLog, sanitizeAuditArgs, canonicalAuditTool } from "../../audit.js";
 import { envFlag } from "../../security/capabilities.js";
 import { configuredRoots, runtimeOwnedRoots } from "../../security/pathGuard.js";
 import { getProviderStatuses } from "../../providers/registry.js";
@@ -125,6 +125,7 @@ function recordAudit(status: "success" | "error", error?: unknown) {
   const context = toolAuditContext.getStore();
   if (!context || context.recorded) return;
   context.recorded = true;
+  if(canonicalAuditTool(context.tool).startsWith("fs."))return;
 
   void appendAudit({
     timestamp: new Date().toISOString(),
@@ -391,6 +392,7 @@ function createServer() {
       content: z.string(),
       overwrite: z.boolean().optional(),
       create_parents: z.boolean().optional(),
+      allow_non_atomic_create:z.boolean().optional(),
     },
     {
       title: "Write File",
@@ -399,9 +401,9 @@ function createServer() {
       idempotentHint: true,
       openWorldHint: false,
     },
-    async ({ path, content, overwrite, create_parents }) => {
+    async ({ path, content, overwrite, create_parents,allow_non_atomic_create }) => {
       try {
-        return ok((await executeRoutedAction("fs.write", { path, content, overwrite: overwrite ?? true, create_parents: create_parents ?? true })).result);
+        return ok((await executeRoutedAction("fs.write", { path, content, overwrite: overwrite ?? true, create_parents: create_parents ?? true,allow_non_atomic_create:allow_non_atomic_create??false })).result);
       } catch (error) {
         return fail(error);
       }
@@ -414,6 +416,7 @@ function createServer() {
     {
       path: z.string(),
       content: z.string(),
+      allow_non_atomic_create:z.boolean().optional(),
     },
     {
       title: "Append File",
@@ -422,9 +425,9 @@ function createServer() {
       idempotentHint: false,
       openWorldHint: false,
     },
-    async ({ path, content }) => {
+    async ({ path, content,allow_non_atomic_create }) => {
       try {
-        return ok((await executeRoutedAction("fs.append", { path, content })).result);
+        return ok((await executeRoutedAction("fs.append", { path, content,allow_non_atomic_create:allow_non_atomic_create??false })).result);
       } catch (error) {
         return fail(error);
       }

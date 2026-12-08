@@ -323,6 +323,7 @@ export type ApprovalState =
 
 export type DiagnosticsRequest = {
   auditLimit?: number;
+  auditTool?: string;
 };
 
 export type HealthRequest =

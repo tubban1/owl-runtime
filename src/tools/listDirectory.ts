@@ -6,6 +6,7 @@ export async function listDirectory(inputPath: string) {
   const entries = await fs.readdir(safePath, { withFileTypes: true });
 
   return entries
+    .filter(entry=>!entry.name.startsWith(".owl-fs-lock-"))
     .map((entry) => ({
       name: entry.name,
       type: entry.isDirectory() ? "directory" : entry.isFile() ? "file" : "other",
