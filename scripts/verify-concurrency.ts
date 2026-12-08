@@ -226,11 +226,13 @@ try {
       command: "sleep 20",
       cwd: repoA,
       workspace_mode: "write",
+      include_control_token: true,
     }),
   );
   const processResult = started.result as {
     processId: string;
     ownerSessionId: string;
+    controlToken: string;
     durable: boolean;
   };
   processId = processResult.processId;
@@ -263,11 +265,13 @@ try {
     /PROCESS_OWNED/,
   );
 
-  // If the original transport disconnects, an explicit claim transfers
-  // control without changing the durable process:<id> workspace owner.
+  // Disconnect is not consent. An explicit capability transfers control
+  // without changing the durable process:<id> workspace owner.
   runtimeSessionManager.disconnect(sessionA.sessionId);
+  await assert.rejects(() => withExecutionContext(sessionB, async () =>
+    await claimRecoveredProcess(processId)), /PROCESS_NOT_ORPHANED/);
   const claimed = await withExecutionContext(sessionB, async () =>
-    await claimRecoveredProcess(processId),
+    await claimRecoveredProcess(processId, processResult.controlToken),
   );
   assert.equal(claimed.ownerSessionId, sessionB.sessionId);
   assert.equal(

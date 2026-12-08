@@ -73,6 +73,12 @@ function commit(kind:ObservationKind,root:string,id:string,row:Row|null){
   const prior=s.byId.get(id);
   if(s.loading)s.overlay?.set(id,row);
   if(s.loaded||s.loading)put(s,id,row);
+  // A transfer must explicitly remove the prior observer-visible identity.
+  if(prior&&row&&(prior.owner!==row.owner||prior.principal!==row.principal)){
+    changes.push({sequence:++sequence,kind,root,owner:prior.owner,principal:prior.principal,id,
+      at:new Date().toISOString(),operation:"remove",status:"removed"});
+    if(changes.length>RETAIN)changes.shift();
+  }
   // Do not record unbounded payloads or duplicate writes as execution events.
   const effective=row??prior;
   if(effective && (!prior||!row||JSON.stringify(prior)!==JSON.stringify(row))){

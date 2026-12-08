@@ -1,3 +1,4 @@
+import {appendAudit} from "../audit.js";
 import {observationPrincipal} from "../runtime/observationPrincipal.js";
 import {readAuthorizedRuntimeObservation} from "./runtimeObservation.js";
 import type { Express, Request } from "express";
@@ -221,15 +222,21 @@ export function registerRuntimeHttpApi(
 
   // Distinct observation boundary, not an execution RPC and never grants control.
   app.post("/runtime/v0.1/observation", async (req,res) => {
-    if(!apiTokenAuthorized(req)){unauthorized(res);return;}
+    const started=Date.now();
+    let status:"success"|"error"="error";
     try {
+      if(!apiTokenAuthorized(req)){unauthorized(res);return;}
       const access=await assertRuntimeAccessAllowed();
       const result=await readAuthorizedRuntimeObservation(req.body,logicalSessionId(req),access);
+      status="success";
       res.json({ok:true,apiVersion:RUNTIME_PUBLIC_API_VERSION,result});
     } catch(error) {
       const code=error instanceof Error && error.message==="OBSERVATION_CURSOR_INVALID"
         ? "OBSERVATION_CURSOR_INVALID":"OBSERVATION_NOT_AUTHORIZED";
       res.status(code==="OBSERVATION_CURSOR_INVALID"?400:403).json({ok:false,error:{code,message:code}});
+    } finally {
+      // Do not persist grant, signature, principal, owner IDs, query or results.
+      await appendAudit({timestamp:new Date().toISOString(),tool:"runtime.observation",status,durationMs:Date.now()-started,args:{}}).catch(()=>{});
     }
   });
 
