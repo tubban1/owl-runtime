@@ -335,7 +335,7 @@ export type HealthRequest =
 
 export type ProcessRequest = (
   | { op?: "list" }
-  | { op: "status" | "observe"; process_id: string; tail_chars?: number }
+  | { op: "status" | "observe"; process_id: string; tail_chars?: number; control_token?: string }
   | {
       op: "wait";
       process_id: string;
@@ -343,6 +343,7 @@ export type ProcessRequest = (
       timeout_ms?: number;
       poll_ms?: number;
       tail_chars?: number;
+      control_token?: string;
     }
   | {
       op: "interact";

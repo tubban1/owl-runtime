@@ -486,3 +486,11 @@ export function classifyShellResourceDemand(command: string): ResourceDemand {
     ],
   };
 }
+
+// A conservative service lane, not an authorization or sandbox mechanism.
+// Only simple, explicitly loopback-bound Python static servers qualify. All
+// other commands retain the ordinary foreground/managed admission policy.
+export function isLoopbackStaticService(command: string): boolean {
+  const match = /^\s*(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py(?:\.exe)?)\s+-m\s+http\.server\s+(\d{1,5})\s+--bind\s+127\.0\.0\.1\s*$/i.exec(command);
+  return Boolean(match && Number(match[1]) >= 1024 && Number(match[1]) <= 65535);
+}

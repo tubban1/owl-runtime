@@ -127,6 +127,16 @@ try {
     /PROCESS_NOT_ORPHANED/,
   );
 
+  // Read and observe from a fresh transport without transferring ownership.
+  await assert.rejects(() => withExecutionContext(sessionB, () =>
+    getProcessOutput(started.processId, 1000)), /PROCESS_OWNED/);
+  await assert.rejects(() => withExecutionContext(sessionB, () =>
+    getProcessOutput(started.processId, 1000, "wrong-token-value-that-is-long-enough")), /PROCESS_OWNED/);
+  const authorizedRead = await withExecutionContext(sessionB, () =>
+    getProcessOutput(started.processId, 1000, started.controlToken));
+  assert.equal(authorizedRead.processId, started.processId);
+  assert.equal((await readManagedProcess(started.processId)).ownerSessionId, sessionA.sessionId);
+
   const claimed = await withExecutionContext(sessionB, async () =>
     await claimRecoveredProcess(started.processId, started.controlToken),
   );

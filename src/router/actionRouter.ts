@@ -328,9 +328,10 @@ const actions = {
     schema: z.object({
       process_id: z.string(),
       tail_chars: processOutputTailCharsInput,
+      control_token: z.string().min(20).optional(),
     }),
-    run: ({ process_id, tail_chars }: any) =>
-      getProcessOutput(process_id, normalizeProcessOutputTailChars(tail_chars)),
+    run: ({ process_id, tail_chars, control_token }: any) =>
+      getProcessOutput(process_id, normalizeProcessOutputTailChars(tail_chars), control_token),
   },
   "shell.kill": {
     provider: "shell",

@@ -29,6 +29,9 @@ jobs:
       - run: npm run verify:approval-resume
       - run: npm run verify:fault-recovery
       - run: npm run verify:shell-exec-settlement
+      - run: npx tsx scripts/verify-service-admission.ts
+      - run: npx tsx scripts/verify-service-admission-live.ts
+      - run: npx tsx scripts/verify-process-control-capability.ts
       - run: npm run verify:shell-concurrency-cap
       - run: npx tsx scripts/verify-shell-delete-review.ts
       - run: npm run verify:publish-m6
@@ -45,3 +48,6 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run verify:shell-exec-settlement
+      - run: npx tsx scripts/verify-service-admission.ts
+      - run: npx tsx scripts/verify-service-admission-live.ts
+      - run: npx tsx scripts/verify-process-control-capability.ts

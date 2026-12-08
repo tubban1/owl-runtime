@@ -712,6 +712,7 @@ export async function startProcess(
       stdoutPath: record.stdoutPath,
       stderrPath: record.stderrPath,
       concurrencyWaitMs: concurrencyPermit.waitMs,
+      resourceLane: concurrencyPermit.lane,
       durable: true,
     };
   } catch (error) {
@@ -891,9 +892,11 @@ export async function claimRecoveredProcess(
 export async function observeProcess(
   processId: string,
   tailChars = 20_000,
+  controlToken?: string,
 ) {
-  const record = await reconcileRecord(await readManagedProcess(processId));
-  assertProcessOwner(record);
+  const stored = await readManagedProcess(processId);
+  assertProcessOwner(stored, controlToken);
+  const record = await reconcileRecord(stored);
   const [stdout, stderr] = await Promise.all([
     readLogTail(record.stdoutPath, tailChars),
     readLogTail(record.stderrPath, tailChars),
@@ -959,6 +962,7 @@ export async function waitForProcessState(
     timeoutMs?: number;
     pollMs?: number;
     tailChars?: number;
+    controlToken?: string;
   } = {},
 ) {
   const targets = new Set<ObservationState>(
@@ -969,7 +973,7 @@ export async function waitForProcessState(
   const timeoutMs = Math.min(Math.max(Math.trunc(options.timeoutMs ?? 30_000), 0), 60_000);
   const pollMs = Math.min(Math.max(Math.trunc(options.pollMs ?? 250), 100), 5_000);
   const deadline = Date.now() + timeoutMs;
-  let observation = await observeProcess(processId, options.tailChars ?? 20_000);
+  let observation = await observeProcess(processId, options.tailChars ?? 20_000, options.controlToken);
 
   while (
     !targets.has(observation.state) &&
@@ -977,7 +981,7 @@ export async function waitForProcessState(
     Date.now() < deadline
   ) {
     await cancellableSleep(pollMs);
-    observation = await observeProcess(processId, options.tailChars ?? 20_000);
+    observation = await observeProcess(processId, options.tailChars ?? 20_000, options.controlToken);
   }
 
   return {
@@ -999,7 +1003,7 @@ export async function interactWithManagedProcess(
   } = {},
 ) {
   const tailChars = options.tailChars ?? 20_000;
-  const before = await observeProcess(processId, tailChars);
+  const before = await observeProcess(processId, tailChars, options.controlToken);
   const beforeData = before.data as Record<string, unknown>;
   const beforeStdout =
     typeof beforeData.stdout === "string" ? beforeData.stdout : "";
@@ -1022,7 +1026,7 @@ export async function interactWithManagedProcess(
   );
   const deadline = Date.now() + timeoutMs;
 
-  let observation = await observeProcess(processId, tailChars);
+  let observation = await observeProcess(processId, tailChars, options.controlToken);
   let matched = false;
 
   while (true) {
@@ -1044,7 +1048,7 @@ export async function interactWithManagedProcess(
     if (Date.now() >= deadline) break;
 
     await cancellableSleep(pollMs);
-    observation = await observeProcess(processId, tailChars);
+    observation = await observeProcess(processId, tailChars, options.controlToken);
   }
 
   return {
@@ -1059,9 +1063,11 @@ export async function interactWithManagedProcess(
 export async function getProcessOutput(
   processId: string,
   tailChars = 20_000,
+  controlToken?: string,
 ) {
-  const record = await reconcileRecord(await readManagedProcess(processId));
-  assertProcessOwner(record);
+  const stored = await readManagedProcess(processId);
+  assertProcessOwner(stored, controlToken);
+  const record = await reconcileRecord(stored);
   const [stdout, stderr] = await Promise.all([
     readLogTail(record.stdoutPath, tailChars),
     readLogTail(record.stderrPath, tailChars),

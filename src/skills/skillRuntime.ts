@@ -2296,12 +2296,14 @@ const skills: SkillDefinition[] = [
         return await getProcessOutput(
           processId,
           typeof args.tail_chars === "number" ? args.tail_chars : 20_000,
+          typeof args.control_token === "string" ? args.control_token : undefined,
         );
       }
       if (operation === "observe") {
         return await observeProcess(
           processId,
           typeof args.tail_chars === "number" ? args.tail_chars : 20_000,
+          typeof args.control_token === "string" ? args.control_token : undefined,
         );
       }
       if (operation === "wait") {
@@ -2318,6 +2320,7 @@ const skills: SkillDefinition[] = [
           timeoutMs: typeof args.timeout_ms === "number" ? args.timeout_ms : undefined,
           pollMs: typeof args.poll_ms === "number" ? args.poll_ms : undefined,
           tailChars: typeof args.tail_chars === "number" ? args.tail_chars : undefined,
+          controlToken: typeof args.control_token === "string" ? args.control_token : undefined,
         });
       }
       if (operation === "interact") {
