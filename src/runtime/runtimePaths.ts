@@ -20,16 +20,30 @@ export function runtimeCandidateMode(): boolean {
 
 // Resolve symlinks in the existing parent as well as in the target. A test
 // state root must never alias, contain, or sit within a live state root.
-function canonicalStatePath(input: string): string {
+function canonicalStatePath(input: string, depth = 0): string {
+  if (depth > 40) throw new Error("OWL_TEST_STATE_ROOT_NOT_ISOLATED");
   let existing = path.resolve(input);
   const missing: string[] = [];
-  while (!fs.existsSync(existing)) {
-    const parent = path.dirname(existing);
-    if (parent === existing) break;
-    missing.unshift(path.basename(existing));
-    existing = parent;
+  while (true) {
+    try {
+      // lstat sees dangling links, unlike existsSync. Resolve the link
+      // destination even if the production directory has not been created.
+      const entry = fs.lstatSync(existing);
+      if (entry.isSymbolicLink()) {
+        const target = fs.readlinkSync(existing);
+        return canonicalStatePath(path.resolve(path.dirname(existing), target, ...missing), depth + 1);
+      }
+      return path.resolve(fs.realpathSync(existing), ...missing);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw new Error("OWL_TEST_STATE_ROOT_NOT_ISOLATED", { cause: error });
+      }
+      const parent = path.dirname(existing);
+      if (parent === existing) throw new Error("OWL_TEST_STATE_ROOT_NOT_ISOLATED");
+      missing.unshift(path.basename(existing));
+      existing = parent;
+    }
   }
-  return path.resolve(fs.realpathSync(existing), ...missing);
 }
 
 function assertIsolatedTestRoot(input: string): void {
