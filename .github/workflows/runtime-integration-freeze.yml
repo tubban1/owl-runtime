@@ -29,6 +29,7 @@ jobs:
       - run: node --version
       - run: npm ci
       - run: npm run typecheck
+      - run: npm run verify:filesystem-compatibility
       - run: npm run verify:claude-acceptance
       - run: npm run verify:request-replay
       - run: npm run verify:storage-key-provider
@@ -69,3 +70,4 @@ jobs:
       - run: npm ci
       - run: npx tsx scripts/verify-claude-acceptance-regressions.ts
       - run: npx tsx scripts/verify-process-control-capability.ts
+      - run: npm run verify:filesystem-compatibility

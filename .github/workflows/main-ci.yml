@@ -26,6 +26,7 @@ jobs:
       - run: npm run build
       # Fail before synthetic tests can accidentally target a live state root.
       - run: npm run verify:state-isolation
+      - run: npm run verify:filesystem-compatibility
       - run: npm run verify:approval-resume
       - run: npm run verify:fault-recovery
       - run: npm run verify:shell-exec-settlement
@@ -45,3 +46,4 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run verify:shell-exec-settlement
+      - run: npm run verify:filesystem-compatibility

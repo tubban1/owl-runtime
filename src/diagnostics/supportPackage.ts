@@ -77,6 +77,7 @@ function safeStateSchema(status: Awaited<ReturnType<typeof getStateSchemaStatus>
 
 export type SupportPackageOptions = {
   auditLimit?: number;
+  auditTool?: string;
 };
 
 export async function createSupportPackage(
@@ -94,7 +95,7 @@ export async function createSupportPackage(
       listPersistentTasks(),
       listProcesses(),
       listWorkspaceLeases(),
-      auditLimit > 0 ? readAuditLog(auditLimit) : Promise.resolve([]),
+      auditLimit > 0 ? readAuditLog(auditLimit,options.auditTool) : Promise.resolve([]),
     ]);
 
   const providerSignals = providers.map((status) => {
@@ -157,6 +158,7 @@ export async function createSupportPackage(
     tool: entry.tool,
     status: entry.status,
     durationMs: entry.durationMs,
+    ...(entry.execution?{execution:entry.execution}:{}),
     error:
       typeof entry.error === "string" ? redactText(entry.error) : null,
   }));

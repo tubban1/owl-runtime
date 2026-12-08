@@ -1,3 +1,6 @@
+import {appendAudit} from "../audit.js";
+import {randomUUID,createHash} from "node:crypto";
+import {classifyFilesystemError,fsFailure} from "../tools/filesystemCommit.js";
 import { z } from "zod";
 import {
   normalizeProcessOutputTailChars,
@@ -193,17 +196,18 @@ const actions = {
       content: z.string(),
       overwrite: z.boolean().optional(),
       create_parents: z.boolean().optional(),
+      allow_non_atomic_create:z.boolean().optional(),
     }),
     destructive: true,
-    run: ({ path, content, overwrite, create_parents }: any) =>
-      writeFile(path, content, overwrite ?? true, create_parents ?? true),
+    run: ({ path, content, overwrite, create_parents,allow_non_atomic_create }: any) =>
+      writeFile(path, content, overwrite ?? true, create_parents ?? true,allow_non_atomic_create??false),
   },
   "fs.append": {
     provider: "filesystem",
     description: "Append UTF-8 text to a file.",
-    schema: z.object({ path: z.string(), content: z.string() }),
+    schema: z.object({ path: z.string(), content: z.string(),allow_non_atomic_create:z.boolean().optional() }),
     destructive: true,
-    run: ({ path, content }: any) => appendFile(path, content),
+    run: ({ path, content,allow_non_atomic_create }: any) => appendFile(path, content,allow_non_atomic_create??false),
   },
   "fs.edit": {
     provider: "filesystem",
@@ -871,7 +875,7 @@ export function validateRoutedAction(action: string, args: unknown) {
   };
 }
 
-export async function executeRoutedAction(
+async function executeRoutedActionInternal(
   action: string,
   args: unknown,
   options?: { bypassResourceKeys?: string[] },
@@ -954,22 +958,24 @@ export async function executeRoutedAction(
     }
   }
 
+  const observe=async(result:unknown)=>{
+    try{
+      const observation=await observeRoutedActionOutcome(action,parsed as JsonObject,result);
+      const verification=defaultVerificationForAction(action,parsed as JsonObject,result,observation);
+      return {observation,verification};
+    }catch(error){
+      if(action.startsWith("fs.")&&contract.sideEffects.length)
+        throw fsFailure("FS_OUTCOME_UNCERTAIN","Mutation returned but post-operation observation failed; reconcile before retry.","verification",true);
+      throw error;
+    }
+  };
   const executed = await resourceArbiter.withResources(
-    action,
-    resources,
-    async () => await withApprovedScopedCapability(action,parsed,approval.receipt,async ()=>await definition.run(parsed)),
-  );
-  const observation = await observeRoutedActionOutcome(
-    action,
-    parsed as JsonObject,
-    executed.result,
-  );
-  const verification = defaultVerificationForAction(
-    action,
-    parsed as JsonObject,
-    executed.result,
-    observation,
-  );
+    action,resources,async()=>{
+      const result=await withApprovedScopedCapability(action,parsed,approval.receipt,async()=>await definition.run(parsed));
+      return {result,observed:action.startsWith("fs.")?await observe(result):undefined};
+    });
+  const result=executed.result.result;
+  const {observation,verification}=executed.result.observed??await observe(result);
 
   return {
     action,
@@ -982,11 +988,53 @@ export async function executeRoutedAction(
     approval,
     observation,
     verification,
-    result: executed.result,
+    result,
   };
   } finally {
     if (lifecycleMutation) runtimeLifecycle.endMutation(lifecycleMutation.id);
   }
+}
+
+// Every file action (MCP, HTTP primitive, task, scheduler, skill) reaches
+// this single boundary. Never record raw paths, arguments, content or errors.
+export async function executeRoutedAction(action:string,args:unknown,options?:{bypassResourceKeys?:string[]}){
+  if(!action.startsWith("fs."))return executeRoutedActionInternal(action,args,options);
+  const ctx=currentExecutionContext(),started=Date.now(),operationId=randomUUID();
+  const hash=(v:string)=>createHash("sha256").update(v).digest("hex").slice(0,24);
+  const execution={operationId,requestIdHash:hash(ctx.requestId),ownerIdHash:hash(ctx.sessionId),origin:ctx.origin};
+  const mutation=!["fs.list","fs.tree","fs.read","fs.read_many","fs.info","fs.search"].includes(action);
+  const record=async(status:"started"|"success"|"error",details:Omit<import("../audit.js").AuditEntry["execution"] & {},keyof typeof execution>,error?:string)=>{
+    await appendAudit({timestamp:new Date().toISOString(),tool:action,status,durationMs:Date.now()-started,args:{},
+      execution:{...execution,...details},...(error?{error}:{})});
+  };
+  try{await record("started",{phase:"admission"});}catch{throw fsFailure("FS_AUDIT_UNAVAILABLE","Cannot persist filesystem attempt; operation was not started.","audit");}
+  let executed;
+  try{
+    executed=await executeRoutedActionInternal(action,args,options);
+  }catch(error){
+    const code=classifyFilesystemError(error,mutation);
+    const uncertain=Boolean((error as {uncertain?:boolean})?.uncertain)||["FS_OUTCOME_UNCERTAIN","FS_PARTIAL_COMMIT","FS_RECOVERY_REQUIRED"].includes(code);
+    try{await record("error",{phase:(error as {phase?:string})?.phase??"execution",errorCode:code,outcomeUncertain:uncertain,
+      recovery:uncertain?"reconcile_before_retry":"no_automatic_mutation_retry",verification:"not_confirmed"},code);}catch{throw fsFailure("FS_RECOVERY_REQUIRED","Cannot persist terminal filesystem audit; reconcile before retry.","audit",mutation);}
+    // Keep policy/fault/validation messages where existing callers depend on
+    // them, but give the transport a stable machine-readable classification.
+    if(error instanceof Error){
+      Object.assign(error,{code,uncertain});
+      throw error;
+    }
+    throw fsFailure(code,"File operation failed.","execution",uncertain);
+  }
+  const result=executed.result as {commit?:{strategy?:string;atomicVisibility?:boolean}};
+  const failedItems=action==="fs.read_many"&&Array.isArray(executed.result)?executed.result.filter((row:any)=>row?.ok===false).length:0;
+  const verification=executed.verification?.status??"not_applicable";
+  const failed=failedItems>0||verification==="failed"||verification==="uncertain";
+  try{await record(failed?"error":"success",{phase:"settled",verification,failedItems,
+    ...(result?.commit?{strategy:result.commit.strategy,atomicVisibility:result.commit.atomicVisibility}:{}),
+    ...(failed?{errorCode:failedItems?"FS_PARTIAL_READ":"FS_VERIFICATION_FAILED",
+      outcomeUncertain:mutation,recovery:mutation?"reconcile_before_retry":"inspect_failed_items"}:{})},
+    failed?failedItems?"FS_PARTIAL_READ":"FS_VERIFICATION_FAILED":undefined);}catch{throw fsFailure("FS_RECOVERY_REQUIRED","Operation returned but its terminal audit could not be persisted; reconcile before retry.","audit",mutation);}
+  if(mutation&&failed)throw fsFailure("FS_VERIFICATION_FAILED","Post-operation verification was not confirmed; reconcile before retry.","verification",true);
+  return executed;
 }
 
 export async function executeActionBatch(

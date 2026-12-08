@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
-import { injectTestFault } from "../runtime/faultInjection.js";
+import { createHash } from "node:crypto";
+import {commitText,commitBytes,commitFileCopy,withFileCommitLocks,fsFailure,errno,classifyFilesystemError,digest} from "./filesystemCommit.js";
 import {
   assertAllowedExistingPath,
   assertAllowedTargetPath,
@@ -13,56 +13,6 @@ const DEFAULT_MAX_RESULTS = 200;
 function sha256Text(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
-
-async function atomicReplaceText(
-  target: string,
-  content: string,
-  options?: { mustNotExist?: boolean },
-): Promise<void> {
-  const directory = path.dirname(target);
-  let existingMode: number | undefined;
-  try {
-    existingMode = (await fs.stat(target)).mode & 0o777;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-
-  const temp = path.join(
-    directory,
-    `.${path.basename(target)}.${process.pid}.${randomUUID()}.tmp`,
-  );
-
-  try {
-    await fs.writeFile(temp, content, {
-      encoding: "utf8",
-      mode: existingMode ?? 0o666,
-      flag: "wx",
-    });
-
-    injectTestFault("filesystem.after_temp_before_commit");
-
-    if (options?.mustNotExist) {
-      try {
-        await fs.link(temp, target);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EEXIST") {
-          throw new Error("File already exists and overwrite=false.");
-        }
-        throw error;
-      }
-      await fs.rm(temp, { force: true });
-    } else {
-      await fs.rename(temp, target);
-    }
-
-    if (existingMode !== undefined) {
-      await fs.chmod(target, existingMode).catch(() => undefined);
-    }
-  } finally {
-    await fs.rm(temp, { force: true }).catch(() => undefined);
-  }
-}
-
 
 export async function getFileInfo(inputPath: string) {
   const safePath = await assertAllowedExistingPath(inputPath);
@@ -88,11 +38,12 @@ export async function searchFiles(
 
   async function walk(dir: string) {
     if (results.length >= maxResults) return;
+    await assertAllowedExistingPath(dir);
     const entries = await fs.readdir(dir, { withFileTypes: true });
 
     for (const entry of entries) {
       if (results.length >= maxResults) return;
-      if (entry.isSymbolicLink()) continue;
+      if (entry.isSymbolicLink()||entry.name.startsWith(".owl-fs-lock-")) continue;
 
       const fullPath = path.join(dir, entry.name);
       const relative = path.relative(root, fullPath);
@@ -126,6 +77,7 @@ export async function writeFile(
   content: string,
   overwrite = true,
   createParents = true,
+  allowNonAtomicCreate = false,
 ) {
   requireCapability("ALLOW_WRITE", true);
   const safePath = await assertAllowedTargetPath(inputPath);
@@ -134,33 +86,28 @@ export async function writeFile(
     await fs.mkdir(path.dirname(safePath), { recursive: true });
   }
 
-  await atomicReplaceText(safePath, content, {
-    mustNotExist: !overwrite,
-  });
+  const commit=await withFileCommitLocks([safePath],()=>commitText(safePath,content,{mustNotExist:!overwrite,allowNonAtomicCreate}));
   return {
     path: safePath,
     bytes: Buffer.byteLength(content, "utf8"),
     contentSha256: sha256Text(content),
+    commit,
   };
 }
 
-export async function appendFile(inputPath: string, content: string) {
+export async function appendFile(inputPath: string, content: string,allowNonAtomicCreate=false) {
   requireCapability("ALLOW_WRITE", true);
   const safePath = await assertAllowedTargetPath(inputPath);
   await fs.mkdir(path.dirname(safePath), { recursive: true });
-  let original = "";
-  try {
-    original = await fs.readFile(safePath, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-  }
-  const expected = original + content;
-  await fs.appendFile(safePath, content, { encoding: "utf8" });
-  return {
-    path: safePath,
-    bytesAppended: Buffer.byteLength(content, "utf8"),
-    contentSha256: sha256Text(expected),
-  };
+  return withFileCommitLocks([safePath],async()=>{
+    let original=Buffer.alloc(0);
+    let exists=true;
+    try{original=await fs.readFile(safePath);}
+    catch(e){if(errno(e)!=="ENOENT")throw e;exists=false;}
+    const expected=Buffer.concat([original,Buffer.from(content,"utf8")]);
+    const commit=await commitBytes(safePath,expected,exists?{expectedSha256:digest(original)}:{mustNotExist:true,allowNonAtomicCreate});
+    return {path:safePath,bytesAppended:Buffer.byteLength(content,"utf8"),contentSha256:digest(expected),commit};
+  });
 }
 
 export async function editFile(
@@ -171,7 +118,8 @@ export async function editFile(
 ) {
   requireCapability("ALLOW_WRITE", true);
   const safePath = await assertAllowedExistingPath(inputPath);
-  const original = await fs.readFile(safePath, "utf8");
+  return withFileCommitLocks([safePath],async()=>{
+  const original = new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(await fs.readFile(safePath));
 
   if (!original.includes(oldText)) {
     throw new Error("old_text was not found; no changes were made.");
@@ -188,12 +136,13 @@ export async function editFile(
     updated = original.replace(oldText, newText);
   }
 
-  await atomicReplaceText(safePath, updated);
+  const commit=await commitText(safePath,updated,{expectedSha256:sha256Text(original)});
   return {
     path: safePath,
     replacements,
-    contentSha256: sha256Text(updated),
+    contentSha256: sha256Text(updated),commit,
   };
+  });
 }
 
 export async function movePath(sourcePath: string, destinationPath: string) {
@@ -201,7 +150,7 @@ export async function movePath(sourcePath: string, destinationPath: string) {
   const source = await assertAllowedExistingPath(sourcePath);
   const destination = await assertAllowedTargetPath(destinationPath);
   await fs.mkdir(path.dirname(destination), { recursive: true });
-  await fs.rename(source, destination);
+  await withFileCommitLocks([source,destination],()=>fs.rename(source,destination));
   return { source, destination };
 }
 
@@ -210,14 +159,23 @@ export async function copyPath(sourcePath: string, destinationPath: string, recu
   const source = await assertAllowedExistingPath(sourcePath);
   const destination = await assertAllowedTargetPath(destinationPath);
   await fs.mkdir(path.dirname(destination), { recursive: true });
-  await fs.cp(source, destination, { recursive, force: true });
-  return { source, destination };
+  const info=await fs.stat(source);
+  if(info.isFile()){
+    if(source===destination)throw fsFailure("FS_LOCK_CONFLICT","Source and destination are the same path.","copy");
+    const commit=await withFileCommitLocks([destination],()=>commitFileCopy(source,destination));
+    return {source,destination,commit,contentSha256:commit.sourceSha256};
+  }
+  try{await fs.cp(source,destination,{recursive,force:true,filter:async src=>{
+    if(path.basename(src).startsWith(".owl-fs-lock-"))throw fsFailure("FS_LOCK_CONFLICT","Source tree has active or unresolved OWL file lock.","copy");
+    await assertAllowedExistingPath(src);return true;
+  }});}catch(e){throw fsFailure("FS_PARTIAL_COMMIT","Recursive copy failed; destination may contain partial changes. Inspect before retry.","copy",true);}
+  return {source,destination,consistency:"non_atomic_recursive_copy"};
 }
 
 export async function deletePath(inputPath: string, recursive = false) {
   requireCapability("ALLOW_DELETE", false);
   const safePath = await assertAllowedExistingPath(inputPath);
-  await fs.rm(safePath, { recursive, force: false });
+  await withFileCommitLocks([safePath],async()=>{try{await fs.rm(safePath,{recursive,force:false});}catch(e){if(recursive)throw fsFailure("FS_PARTIAL_COMMIT","Recursive delete failed; inspect remaining paths before retry.","delete",true);throw e;}});
   return { path: safePath, deleted: true };
 }
 
@@ -248,6 +206,7 @@ export async function readMultipleFiles(paths: string[]) {
           path: inputPath,
           ok: false as const,
           error: error instanceof Error ? error.message : String(error),
+          code:classifyFilesystemError(error),
         };
       }
     }),
@@ -275,12 +234,13 @@ export async function listDirectoryTree(
     dir: string,
     currentDepth: number,
   ): Promise<DirectoryTreeNode[]> {
+    await assertAllowedExistingPath(dir);
     const entries = await fs.readdir(dir, { withFileTypes: true });
     const visible = entries.slice(0, perDirectory);
     const nodes: DirectoryTreeNode[] = [];
 
     for (const entry of visible) {
-      if (entry.isSymbolicLink()) continue;
+      if (entry.isSymbolicLink()||entry.name.startsWith(".owl-fs-lock-")) continue;
       const fullPath = path.join(dir, entry.name);
       const type: DirectoryTreeNode["type"] = entry.isDirectory()
         ? "directory"
@@ -332,6 +292,8 @@ export async function batchEditFiles(
   // Multiple edits targeting the same file must compose in the order supplied.
   // Validate the complete batch in memory first; only write after every edit
   // has succeeded so a late mismatch cannot leave earlier files half-applied.
+  const resolved=await Promise.all(edits.map(async edit=>({...edit,path:await assertAllowedExistingPath(edit.path)})));
+  return withFileCommitLocks(resolved.map(edit=>edit.path),async()=>{
   const files = new Map<
     string,
     { original: string; updated: string }
@@ -342,12 +304,12 @@ export async function batchEditFiles(
     contentSha256?: string;
   }> = [];
 
-  for (const edit of edits) {
+  for (const edit of resolved) {
     if (!edit.oldText) throw new Error("old_text must not be empty.");
-    const safePath = await assertAllowedExistingPath(edit.path);
+    const safePath = edit.path;
     let state = files.get(safePath);
     if (!state) {
-      const original = await fs.readFile(safePath, "utf8");
+      const original = new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(await fs.readFile(safePath));
       state = { original, updated: original };
       files.set(safePath, state);
     }
@@ -368,10 +330,17 @@ export async function batchEditFiles(
     results.push({ path: safePath, replacements });
   }
 
-  for (const [filePath, state] of files) {
-    if (state.updated !== state.original) {
-      await atomicReplaceText(filePath, state.updated);
+  let committed=0;
+  try{
+    for (const [filePath, state] of files) {
+      if (state.updated !== state.original) {
+        await commitText(filePath,state.updated,{expectedSha256:sha256Text(state.original)});
+        committed++;
+      }
     }
+  }catch(e){
+    if(committed)throw fsFailure("FS_PARTIAL_COMMIT",`Batch committed ${committed} file(s) before failure; no automatic replay or rollback.`,"batch",true);
+    throw e;
   }
 
   const digests = new Map(
@@ -384,4 +353,5 @@ export async function batchEditFiles(
     ...result,
     contentSha256: digests.get(result.path),
   }));
+  });
 }
