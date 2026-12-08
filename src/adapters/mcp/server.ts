@@ -652,6 +652,7 @@ function createServer() {
     {
       process_id: z.string(),
       tail_chars: processOutputTailCharsInput,
+      control_token: z.string().min(20).optional(),
     },
     {
       title: "Get Process Output",
@@ -660,9 +661,9 @@ function createServer() {
       idempotentHint: true,
       openWorldHint: false,
     },
-    async ({ process_id, tail_chars }) => {
+    async ({ process_id, tail_chars, control_token }) => {
       try {
-        return ok((await executeRoutedAction("shell.output", { process_id, tail_chars: tail_chars ?? 20000 })).result);
+        return ok((await executeRoutedAction("shell.output", { process_id, tail_chars: tail_chars ?? 20000, control_token })).result);
       } catch (error) {
         return fail(error);
       }

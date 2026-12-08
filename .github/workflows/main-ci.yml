@@ -29,6 +29,13 @@ jobs:
       - run: npm run verify:approval-resume
       - run: npm run verify:fault-recovery
       - run: npm run verify:shell-exec-settlement
+      - run: npx tsx scripts/verify-service-admission.ts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python --version
+      - run: npx tsx scripts/verify-service-admission-live.ts
+      - run: npx tsx scripts/verify-process-control-capability.ts
       - run: npm run verify:shell-concurrency-cap
       - run: npx tsx scripts/verify-shell-delete-review.ts
       - run: npm run verify:publish-m6
@@ -45,3 +52,10 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run verify:shell-exec-settlement
+      - run: npx tsx scripts/verify-service-admission.ts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python --version
+      - run: npx tsx scripts/verify-service-admission-live.ts
+      - run: npx tsx scripts/verify-process-control-capability.ts

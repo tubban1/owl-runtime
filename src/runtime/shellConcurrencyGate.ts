@@ -14,6 +14,7 @@ import {
   deriveShellAdmissionBudget,
   detectHostResourceInventory,
   type ResourceDemand,
+  isLoopbackStaticService,
 } from "./resourceAdmission.js";
 
 type PermitKind = "exec" | "managed";
@@ -24,6 +25,7 @@ type ActivePermit = {
   kind: PermitKind;
   acquiredAt: number;
   demand: ResourceDemand;
+  lane: "work" | "service";
 };
 
 type PendingPermit = {
@@ -32,6 +34,7 @@ type PendingPermit = {
   kind: PermitKind;
   enqueuedAt: number;
   demand: ResourceDemand;
+  lane: "work" | "service";
 };
 
 export type ShellConcurrencyPermit = {
@@ -41,6 +44,7 @@ export type ShellConcurrencyPermit = {
   waitMs: number;
   resourceClass: ResourceDemand["class"];
   computeCredits: number;
+  lane: "work" | "service";
   release: () => void;
 };
 
@@ -176,8 +180,24 @@ async function recoveredManagedProcesses() {
     )
     .map((record) => ({
       record,
-      demand: classifyShellResourceDemand(record.command),
+      ...admissionDemand(record.command, "managed"),
     }));
+}
+
+function admissionDemand(command: string, kind: PermitKind) {
+  const lane = kind === "managed" && isLoopbackStaticService(command) ? "service" as const : "work" as const;
+  const demand = classifyShellResourceDemand(command);
+  // Static serving has a persistent slot and one compute credit. It never
+  // escapes global pressure or process limits.
+  return { lane, demand: lane === "service" ? {...demand,class:"light" as const,computeCredits:1} : demand };
+}
+
+function serviceSlotLimit(budget: {globalSlots:number;perWorkspaceSlots:number;mode:string}) {
+  // Reserve a global slot for useful work; admit no new service in protective
+  // or drain-only mode. A separate bounded workspace service lane prevents
+  // idle services monopolizing the ordinary workspace work slots.
+  return budget.mode === "normal" || budget.mode === "constrained"
+    ? Math.min(budget.globalSlots-1,budget.perWorkspaceSlots,4) : 0;
 }
 
 function totalCredits(
@@ -202,7 +222,7 @@ export async function acquireShellConcurrencyPermit(input: {
   const signal = currentCancellationSignal();
   throwIfCancelled(signal);
 
-  const demand = classifyShellResourceDemand(input.command);
+  const {demand,lane} = admissionDemand(input.command,input.kind);
   const waitLimitMs =
     input.waitMs === undefined
       ? defaultWaitMs
@@ -214,6 +234,7 @@ export async function acquireShellConcurrencyPermit(input: {
     kind: input.kind,
     enqueuedAt,
     demand,
+    lane,
   });
 
   try {
@@ -230,10 +251,12 @@ export async function acquireShellConcurrencyPermit(input: {
       const activeItems = activePermits.map((permit) => ({
         workspace: permit.workspace,
         demand: permit.demand,
+        lane: permit.lane,
       }));
-      const recoveredItems = recovered.map(({ record, demand }) => ({
+      const recoveredItems = recovered.map(({ record, demand, lane }) => ({
         workspace: record.workspace,
         demand,
+        lane,
       }));
       const allItems = [...activeItems, ...recoveredItems];
       const workspaceItems = allItems.filter(
@@ -241,18 +264,25 @@ export async function acquireShellConcurrencyPermit(input: {
       );
 
       const globalSlots = totalSlots(allItems);
-      const workspaceSlots = totalSlots(workspaceItems);
+      const workspaceWork = workspaceItems.filter(item=>item.lane==="work");
+      const services = allItems.filter(item=>item.lane==="service");
+      const workspaceServices = workspaceItems.filter(item=>item.lane==="service");
+      const serviceLimit = serviceSlotLimit(budget);
+      const workspaceSlots = totalSlots(workspaceWork);
       const globalCredits = totalCredits(allItems);
-      const workspaceCredits = totalCredits(workspaceItems);
+      const workspaceCredits = totalCredits(workspaceWork);
 
       const slotsFit =
         globalSlots + demand.processSlots <= budget.globalSlots &&
-        workspaceSlots + demand.processSlots <= budget.perWorkspaceSlots;
+        (lane === "service"
+          ? totalSlots(services)+demand.processSlots <= Math.min(budget.globalSlots-1,4) &&
+            totalSlots(workspaceServices)+demand.processSlots <= serviceLimit
+          : workspaceSlots + demand.processSlots <= budget.perWorkspaceSlots);
       const creditsFit =
         globalCredits + demand.computeCredits <=
           budget.globalComputeCredits &&
-        workspaceCredits + demand.computeCredits <=
-          budget.perWorkspaceComputeCredits;
+        (lane === "service" || workspaceCredits + demand.computeCredits <=
+          budget.perWorkspaceComputeCredits);
 
       if (slotsFit && creditsFit) {
         const acquiredAt = Date.now();
@@ -262,6 +292,7 @@ export async function acquireShellConcurrencyPermit(input: {
           kind: input.kind,
           acquiredAt,
           demand,
+          lane,
         });
         pending.delete(input.id);
 
@@ -271,6 +302,7 @@ export async function acquireShellConcurrencyPermit(input: {
           workspace: input.workspace,
           kind: input.kind,
           waitMs: acquiredAt - enqueuedAt,
+          lane,
           resourceClass: demand.class,
           computeCredits: demand.computeCredits,
           release: () => {
@@ -291,7 +323,8 @@ export async function acquireShellConcurrencyPermit(input: {
             `workspace credits ${workspaceCredits}/${budget.perWorkspaceComputeCredits}`,
             `runtime slots ${globalSlots}/${budget.globalSlots}`,
             `runtime credits ${globalCredits}/${budget.globalComputeCredits}`,
-            `requested=${demand.class}:${demand.computeCredits} credits.`,
+            `services ${totalSlots(services)}/${Math.max(0,Math.min(budget.globalSlots-1,4))}; workspace services ${totalSlots(workspaceServices)}/${serviceLimit}`,
+            `requested=${lane}/${demand.class}:${demand.computeCredits} credits.`,
             "Retry after capacity recovers or use a separate worktree/target.",
           ].join(" "),
         );
@@ -317,7 +350,8 @@ export async function acquireShellConcurrencyPermit(input: {
               credits:globalCredits,creditLimit:budget.globalComputeCredits},
             workspace:{slots:workspaceSlots,limit:budget.perWorkspaceSlots,
               credits:workspaceCredits,creditLimit:budget.perWorkspaceComputeCredits},
-            demand:{class:demand.class,credits:demand.computeCredits}
+            services:{slots:totalSlots(services),workspaceSlots:totalSlots(workspaceServices),workspaceLimit:serviceLimit},
+            demand:{class:demand.class,credits:demand.computeCredits,lane}
           }
         });
         throw error;
@@ -356,15 +390,17 @@ export async function shellConcurrencyStatus() {
         kind: permit.kind,
         source: "runtime" as const,
         activeMs: Date.now() - permit.acquiredAt,
+        lane: permit.lane,
         resourceClass: permit.demand.class,
         computeCredits: permit.demand.computeCredits,
       })),
-      ...recovered.map(({ record, demand }) => ({
+      ...recovered.map(({ record, demand, lane }) => ({
         id: `managed:${record.processId}`,
         workspace: record.workspace,
         kind: "managed" as const,
         source: "recovered" as const,
         activeMs: Math.max(0, Date.now() - Date.parse(record.startedAt)),
+        lane,
         resourceClass: demand.class,
         computeCredits: demand.computeCredits,
       })),
@@ -373,6 +409,7 @@ export async function shellConcurrencyStatus() {
       id: permit.id,
       workspace: permit.workspace,
       kind: permit.kind,
+      lane: permit.lane,
       resourceClass: permit.demand.class,
       computeCredits: permit.demand.computeCredits,
       waitingMs: Date.now() - permit.enqueuedAt,
