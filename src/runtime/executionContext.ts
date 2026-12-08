@@ -18,6 +18,7 @@ export type ExecutionContext = {
   requestId: string;
   origin: ExecutionOrigin;
   taskId?: string;
+  observationPrincipal?: string;
   stepId?: string;
   loopId?: string;
   scheduleId?: string;

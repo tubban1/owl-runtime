@@ -1,3 +1,5 @@
+import {observationPrincipal} from "../runtime/observationPrincipal.js";
+import {readAuthorizedRuntimeObservation} from "./runtimeObservation.js";
 import type { Express, Request } from "express";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -217,6 +219,20 @@ export function registerRuntimeHttpApi(
     }
   });
 
+  // Distinct observation boundary, not an execution RPC and never grants control.
+  app.post("/runtime/v0.1/observation", async (req,res) => {
+    if(!apiTokenAuthorized(req)){unauthorized(res);return;}
+    try {
+      const access=await assertRuntimeAccessAllowed();
+      const result=await readAuthorizedRuntimeObservation(req.body,logicalSessionId(req),access);
+      res.json({ok:true,apiVersion:RUNTIME_PUBLIC_API_VERSION,result});
+    } catch(error) {
+      const code=error instanceof Error && error.message==="OBSERVATION_CURSOR_INVALID"
+        ? "OBSERVATION_CURSOR_INVALID":"OBSERVATION_NOT_AUTHORIZED";
+      res.status(code==="OBSERVATION_CURSOR_INVALID"?400:403).json({ok:false,error:{code,message:code}});
+    }
+  });
+
   app.post("/runtime/v0.1/rpc", async (req, res) => {
     const requestId =
       req.header("x-owl-request-id")?.trim() ||
@@ -269,14 +285,14 @@ export function registerRuntimeHttpApi(
 
       try {
         const invoke = async () => {
-          if (requiresRuntimeAccess(parsed.method)) {
-            await assertRuntimeAccessAllowed();
-          }
+          const access=requiresRuntimeAccess(parsed.method)
+            ? await assertRuntimeAccessAllowed() : undefined;
           return await withExecutionContext(
             {
               sessionId: sessionId!,
               requestId,
               origin: "api",
+              observationPrincipal: access ? observationPrincipal(access) : undefined,
             },
             async () =>
               await invokeRuntimeRpc(

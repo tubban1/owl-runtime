@@ -50,6 +50,7 @@ jobs:
       - run: npm run verify:runtime-integration-freeze
       - run: npm run verify:detached-task-progress
       - run: npm run verify:public-runtime-client
+      - run: npm run verify:runtime-observation
       - run: npm run verify:http-runtime-client
       - run: npm run verify:mcp-session-reconnect
       - run: npm run build:types

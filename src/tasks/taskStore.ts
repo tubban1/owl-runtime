@@ -1,3 +1,4 @@
+import {prepareTaskObservation,observeTaskDelete,hydrateTasks} from "../runtime/observationIndex.js";
 import { runtimeStatePath } from "../runtime/runtimePaths.js";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -104,6 +105,7 @@ export interface PersistentTask {
   id: string;
   label: string;
   ownerSessionId?: string;
+  observationPrincipal?: string;
   orchestration?: PersistentTaskOrchestration;
   provenance?: PersistentTaskProvenance;
   executionRevision?: ExecutionRevision;
@@ -266,6 +268,7 @@ export async function writePersistentTask(task: PersistentTask): Promise<void> {
 
   const filePath = taskPath(task.id);
   const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+  const commitObservation=prepareTaskObservation(taskDir(),task);
   const envelope = encryptTask(task, key);
 
   await fs.writeFile(tempPath, JSON.stringify(envelope) + "\n", {
@@ -274,6 +277,7 @@ export async function writePersistentTask(task: PersistentTask): Promise<void> {
     flag: "wx",
   });
   await fs.rename(tempPath, filePath);
+  commitObservation();
   await fs.chmod(filePath, 0o600).catch(() => undefined);
 }
 
@@ -289,6 +293,7 @@ export async function readPersistentTask(id: string): Promise<PersistentTask> {
 export async function deletePersistentTaskRecord(id: string): Promise<void> {
   await ensureTaskDir();
   await fs.rm(taskPath(id), { force: false });
+  observeTaskDelete(taskDir(),id);
 }
 
 export async function listPersistentTaskRecords(): Promise<PersistentTask[]> {
@@ -326,3 +331,5 @@ export function appendTaskEvent(
     task.events.splice(0, task.events.length - 1000);
   }
 }
+
+export async function taskObservationRoot(){const root=taskDir();await hydrateTasks(root,listPersistentTaskRecords);return root;}

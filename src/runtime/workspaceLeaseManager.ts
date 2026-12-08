@@ -1,3 +1,4 @@
+import {prepareLeaseObservation,observeLeaseDelete,hydrateLeases} from "./observationIndex.js";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -29,6 +30,7 @@ export type WorkspaceLeaseRecord = {
   mode: "write";
   ownerKey: string;
   ownerSessionId: string;
+  observationPrincipal?: string;
   ownerTaskId?: string;
   runtimeInstanceId?: string;
   purpose: string;
@@ -180,18 +182,21 @@ async function writeLease(record: WorkspaceLeaseRecord): Promise<void> {
   record.updatedAt = new Date().toISOString();
   const target = leasePath(record.workspace);
   const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  const commitObservation=prepareLeaseObservation(leaseDir(),record);
   await fs.writeFile(temp, JSON.stringify(record, null, 2) + "\n", {
     encoding: "utf8",
     mode: 0o600,
     flag: "wx",
   });
   await fs.rename(temp, target);
+  commitObservation();
   await fs.chmod(target, 0o600).catch(() => undefined);
 }
 
 async function deleteLease(workspace: string): Promise<void> {
   await ensureDir();
   await fs.rm(leasePath(workspace), { force: true });
+  observeLeaseDelete(leaseDir(),workspace);
 }
 
 let serial: Promise<unknown> = Promise.resolve();
@@ -300,6 +305,7 @@ export async function ensureWorkspaceWriteLease(
           mode: "write",
           ownerKey,
           ownerSessionId: context.sessionId,
+          observationPrincipal: context.observationPrincipal,
           ...(context.taskId ? { ownerTaskId: context.taskId } : {}),
           runtimeInstanceId: workspaceRuntimeInstanceId,
           purpose:
@@ -446,6 +452,7 @@ export async function listWorkspaceLeases(): Promise<WorkspaceLeaseRecord[]> {
         if (record.version !== 1) continue;
         if (expired(record)) {
           await fs.rm(path.join(leaseDir(), name), { force: true });
+          observeLeaseDelete(leaseDir(),record.workspace);
           continue;
         }
         records.push(record);
@@ -558,6 +565,7 @@ async function listWorkspaceLeasesUnsafe(): Promise<WorkspaceLeaseRecord[]> {
       if (record.version !== 1) continue;
       if (expired(record)) {
         await fs.rm(filePath, { force: true });
+        observeLeaseDelete(leaseDir(),record.workspace);
         continue;
       }
       records.push(record);
@@ -605,6 +613,7 @@ export async function claimWorkspaceLeaseForRecoveredProcess(
       ? context
       : { ...context, taskId: `process:${processId}` };
     record.ownerSessionId = context.sessionId;
+    if(record.observationPrincipal!==context.observationPrincipal)record.observationPrincipal=undefined;
     record.ownerTaskId = leaseContext.taskId;
     record.ownerKey = executionOwnerKey(leaseContext);
     record.runtimeInstanceId = workspaceRuntimeInstanceId;
@@ -659,3 +668,7 @@ export function getWorkspaceLeaseStorageInfo() {
     hierarchicalWorkspaceConflicts: true,
   };
 }
+
+// Observation hydration must not reclaim or delete any lease.
+async function readLeaseObservationRecords(){return await serialized(async()=>{await ensureDir();const records:WorkspaceLeaseRecord[]=[];for(const name of await fs.readdir(leaseDir())){if(!name.endsWith(".lease.json"))continue;try{const r=JSON.parse(await fs.readFile(path.join(leaseDir(),name),"utf8")) as WorkspaceLeaseRecord;if(r.version===1&&!expired(r))records.push(r);}catch{}}return records;});}
+export async function leaseObservationRoot(){const root=leaseDir();await hydrateLeases(root,readLeaseObservationRecords);return root;}

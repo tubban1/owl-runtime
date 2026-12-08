@@ -663,6 +663,7 @@ export async function startProcess(
       workspaceMode,
       ...(workspaceLeaseId ? { workspaceLeaseId } : {}),
       ownerSessionId: context.sessionId,
+      observationPrincipal: context.observationPrincipal,
       ...(context.taskId ? { ownerTaskId: context.taskId } : {}),
       controlTokenHash: hashProcessControlToken(controlToken),
       startedAt: now,
@@ -872,6 +873,7 @@ export async function claimRecoveredProcess(
   const context = currentExecutionContext();
   const previousOwnerSessionId = record.ownerSessionId;
   record.ownerSessionId = context.sessionId;
+  if(record.observationPrincipal!==context.observationPrincipal)record.observationPrincipal=undefined;
   record.ownerTaskId = context.taskId;
   await claimWorkspaceLeaseForRecoveredProcess(processId, context);
   await writeManagedProcess(record);
