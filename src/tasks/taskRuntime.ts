@@ -605,8 +605,17 @@ async function recoverInterruptedTask(task: PersistentTask): Promise<PersistentT
   return task;
 }
 
+function taskVisibleToWorkstream(task:PersistentTask):boolean {
+  const c=currentExecutionContext();
+  if(c.origin==="system"||!/^owl-(?:workstream|owner):/.test(c.sessionId))return true;
+  return task.ownerSessionId===c.sessionId &&
+    (!task.observationPrincipal||task.observationPrincipal===c.observationPrincipal);
+}
+
 async function loadTask(id: string): Promise<PersistentTask> {
-  const task = await recoverInterruptedTask(await readPersistentTask(id));
+  const record=await readPersistentTask(id);
+  if(!taskVisibleToWorkstream(record))throw Error("TASK_OWNED: task is not accessible to this logical owner.");
+  const task = await recoverInterruptedTask(record);
   const stage = await ensureTaskStage(task.id);
   let changed = false;
 
@@ -700,6 +709,7 @@ export async function createPersistentTask(
     id,
     label,
     ownerSessionId: currentExecutionContext().sessionId,
+    observationPrincipal: currentExecutionContext().observationPrincipal,
     orchestration,
     provenance: options?.provenance,
     executionRevision,
@@ -844,6 +854,7 @@ export async function createPersistentPrimitiveTask(
     id,
     label,
     ownerSessionId: currentExecutionContext().sessionId,
+    observationPrincipal: currentExecutionContext().observationPrincipal,
     orchestration,
     provenance: options?.provenance,
     executionRevision,
@@ -903,7 +914,7 @@ export async function createPersistentPrimitiveTask(
 export async function listPersistentTasks() {
   const tasks = await listPersistentTaskRecords();
   const recovered: PersistentTask[] = [];
-  for (const task of tasks) recovered.push(await recoverInterruptedTask(task));
+  for (const task of tasks) if(taskVisibleToWorkstream(task)) recovered.push(await recoverInterruptedTask(task));
 
   return recovered.map((task) => ({
     schemaVersion: 1 as const,
@@ -1526,6 +1537,7 @@ export async function runPersistentTask(
         sessionId:
           task.ownerSessionId ?? currentExecutionContext().sessionId,
         taskId: task.id,
+        observationPrincipal: task.observationPrincipal,
         origin: "task",
         executionTarget: normalizeExecutionTarget(task.executionTarget),
       },
@@ -1681,6 +1693,7 @@ export async function runPersistentTask(
                 task.ownerSessionId ?? currentExecutionContext().sessionId,
               origin: "task",
               taskId: task.id,
+              observationPrincipal: task.observationPrincipal,
               stepId: step.id,
               executionTarget: normalizeExecutionTarget(task.executionTarget),
             },

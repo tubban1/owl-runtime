@@ -1,3 +1,4 @@
+import {prepareProcessObservation,observeProcessDelete,hydrateProcesses} from "./observationIndex.js";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -39,6 +40,7 @@ export type ManagedProcessRecord = {
   workspaceMode: "read" | "write";
   workspaceLeaseId?: string;
   ownerSessionId: string;
+  observationPrincipal?: string;
   ownerTaskId?: string;
   /** SHA-256 of the process-scoped control capability; raw token is never persisted. */
   controlTokenHash?: string;
@@ -210,6 +212,7 @@ async function persistManagedProcess(record: ManagedProcessRecord): Promise<void
   record.updatedAt = new Date().toISOString();
   const target = recordPath(record.processId);
   const temp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  const commitObservation=prepareProcessObservation(processDir(),record);
   await fs.writeFile(temp, JSON.stringify(encrypt(record, key)) + "\n", {
     encoding: "utf8",
     mode: 0o600,
@@ -228,6 +231,7 @@ async function persistManagedProcess(record: ManagedProcessRecord): Promise<void
         await new Promise((resolve) => setTimeout(resolve, 15 * (attempt + 1)));
       }
     }
+    commitObservation();
     await fs.chmod(target, 0o600).catch(() => undefined);
   } finally {
     await fs.rm(temp, { force: true }).catch(() => undefined);
@@ -291,6 +295,7 @@ export async function deleteManagedProcess(
 ): Promise<void> {
   await ensureDirs();
   await fs.rm(recordPath(processId), { force: true });
+  observeProcessDelete(processDir(),processId);
 }
 
 export function getProcessStorageInfo() {
@@ -302,3 +307,5 @@ export function getProcessStorageInfo() {
     keyPath: processKeyPath(),
   };
 }
+
+export async function processObservationRoot(){const root=processDir();await hydrateProcesses(root,listManagedProcesses);return root;}

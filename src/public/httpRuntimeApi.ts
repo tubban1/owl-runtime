@@ -1,3 +1,6 @@
+import {appendAudit} from "../audit.js";
+import {observationPrincipal} from "../runtime/observationPrincipal.js";
+import {readAuthorizedRuntimeObservation} from "./runtimeObservation.js";
 import type { Express, Request } from "express";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -217,6 +220,26 @@ export function registerRuntimeHttpApi(
     }
   });
 
+  // Distinct observation boundary, not an execution RPC and never grants control.
+  app.post("/runtime/v0.1/observation", async (req,res) => {
+    const started=Date.now();
+    let status:"success"|"error"="error";
+    try {
+      if(!apiTokenAuthorized(req)){unauthorized(res);return;}
+      const access=await assertRuntimeAccessAllowed();
+      const result=await readAuthorizedRuntimeObservation(req.body,logicalSessionId(req),access);
+      status="success";
+      res.json({ok:true,apiVersion:RUNTIME_PUBLIC_API_VERSION,result});
+    } catch(error) {
+      const code=error instanceof Error && error.message==="OBSERVATION_CURSOR_INVALID"
+        ? "OBSERVATION_CURSOR_INVALID":"OBSERVATION_NOT_AUTHORIZED";
+      res.status(code==="OBSERVATION_CURSOR_INVALID"?400:403).json({ok:false,error:{code,message:code}});
+    } finally {
+      // Do not persist grant, signature, principal, owner IDs, query or results.
+      await appendAudit({timestamp:new Date().toISOString(),tool:"runtime.observation",status,durationMs:Date.now()-started,args:{}}).catch(()=>{});
+    }
+  });
+
   app.post("/runtime/v0.1/rpc", async (req, res) => {
     const requestId =
       req.header("x-owl-request-id")?.trim() ||
@@ -269,14 +292,14 @@ export function registerRuntimeHttpApi(
 
       try {
         const invoke = async () => {
-          if (requiresRuntimeAccess(parsed.method)) {
-            await assertRuntimeAccessAllowed();
-          }
+          const access=requiresRuntimeAccess(parsed.method)
+            ? await assertRuntimeAccessAllowed() : undefined;
           return await withExecutionContext(
             {
               sessionId: sessionId!,
               requestId,
               origin: "api",
+              observationPrincipal: access ? observationPrincipal(access) : undefined,
             },
             async () =>
               await invokeRuntimeRpc(
