@@ -1,0 +1,32 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+const scratch=await fs.mkdtemp(path.join(os.tmpdir(),"owl-shell-wake-"));
+Object.assign(process.env,{OWL_RUNTIME_MODE:"test",OWL_STATE_ROOT:scratch,PROCESS_STATE_DIR:path.join(scratch,"processes"),OWL_RESOURCE_TEST_PARALLELISM:"8",OWL_RESOURCE_TEST_PRESSURE_MODE:"normal",OWL_SHELL_MAX_CONCURRENCY:"1",OWL_SHELL_MAX_CONCURRENCY_PER_WORKSPACE:"1",OWL_SHELL_CONCURRENCY_POLL_MS:"1000"});
+const {acquireShellConcurrencyPermit:acquire,shellConcurrencyStatus:status}=await import("../src/runtime/shellConcurrencyGate.js");
+const {withCancellationSignal}=await import("../src/runtime/cancellation.js");
+const wait=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
+const request=(id:string)=>({id,kind:"exec" as const,workspace:scratch,command:"node --version",waitMs:2500});
+let held:Awaited<ReturnType<typeof acquire>>|undefined;
+try{
+  held=await acquire(request("initial"));
+  const aborter=new AbortController();
+  const cancelled=withCancellationSignal(aborter.signal,()=>acquire(request("cancelled")));
+  const cancellation=assert.rejects(cancelled,/OPERATION_CANCELLED/);
+  await wait(70);
+  aborter.abort("test cancellation");
+  await cancellation;
+  const next=acquire(request("next"));
+  await wait(100);
+  assert.equal((await status()).pending.length,1);
+  const releasedAt=performance.now();
+  held.release();held=undefined;
+  const after=await next;
+  const releaseLatencyMs=Math.round(performance.now()-releasedAt);
+  assert.ok(releaseLatencyMs<500,"Local permit release must not wait for the configured 1s poll");
+  assert.equal((await status()).active.length,1);
+  after.release();
+  assert.equal((await status()).active.length,0);
+  console.log(JSON.stringify({ok:true,configuredPollMs:1000,releaseLatencyMs,cancellationCleaned:true,limitsPreserved:true}));
+}finally{held?.release();await fs.rm(scratch,{recursive:true,force:true});}

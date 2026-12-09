@@ -5,7 +5,7 @@ import {
   type ManagedProcessRecord,
 } from "./processStore.js";
 import {
-  cancellableSleep,
+  OperationCancelledError,
   currentCancellationSignal,
   throwIfCancelled,
 } from "./cancellation.js";
@@ -104,6 +104,29 @@ export function managedProcessAdmissionWaitMs(): number {
 
 const active = new Map<string, ActivePermit>();
 const pending = new Map<string, PendingPermit>();
+// A release wakes local queued operations immediately. The bounded timer is
+// retained to observe external recovered process exits and host pressure.
+let releaseGeneration = 0;
+const releaseWaiters = new Set<() => void>();
+async function waitForCapacityChange(generation: number, ms: number, signal?: AbortSignal): Promise<void> {
+  throwIfCancelled(signal);
+  if (generation !== releaseGeneration) return;
+  await new Promise<void>((resolve, reject) => {
+    let timer: NodeJS.Timeout;
+    const cleanup = () => {
+      clearTimeout(timer);
+      releaseWaiters.delete(wake);
+      signal?.removeEventListener("abort", abort);
+    };
+    const wake = () => { cleanup(); resolve(); };
+    const abort = () => { cleanup(); reject(new OperationCancelledError(signal?.reason)); };
+    releaseWaiters.add(wake);
+    timer = setTimeout(wake, Math.max(0, ms));
+    signal?.addEventListener("abort", abort, {once:true});
+    if(signal?.aborted) abort();
+    else if(generation !== releaseGeneration) wake();
+  });
+}
 
 // Historical encrypted process receipts can exceed 4,000 records. A full
 // directory/decrypt scan at every five-second TTL creates latency even when
@@ -135,7 +158,9 @@ async function processJournalStamp(): Promise<string | null> {
 }
 
 export function releaseShellConcurrencyPermit(id: string): void {
-  active.delete(id);
+  if (!active.delete(id)) return;
+  releaseGeneration++;
+  for (const wake of [...releaseWaiters]) wake();
 }
 
 async function loadRecoveredSnapshot(): Promise<ManagedProcessRecord[]> {
@@ -241,12 +266,14 @@ export async function acquireShellConcurrencyPermit(input: {
     while (true) {
       throwIfCancelled(signal);
 
+      const generation = releaseGeneration;
       const inventory = detectHostResourceInventory();
       const budget = deriveShellAdmissionBudget(inventory, {
         globalSlots: hardGlobalSlots,
         perWorkspaceSlots: hardPerWorkspaceSlots,
       });
       const recovered = await recoveredManagedProcesses();
+      throwIfCancelled(signal);
       const activePermits = [...active.values()];
       const activeItems = activePermits.map((permit) => ({
         workspace: permit.workspace,
@@ -357,10 +384,7 @@ export async function acquireShellConcurrencyPermit(input: {
         throw error;
       }
 
-      await cancellableSleep(
-        Math.min(pollMs, waitLimitMs - elapsed),
-        signal,
-      );
+      await waitForCapacityChange(generation, Math.min(pollMs, waitLimitMs - elapsed), signal);
     }
   } finally {
     pending.delete(input.id);
