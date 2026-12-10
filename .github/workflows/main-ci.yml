@@ -30,6 +30,7 @@ jobs:
       - run: npm run verify:fault-recovery
       - run: npm run verify:shell-exec-settlement
       - run: npx tsx scripts/verify-service-admission.ts
+      - run: npx tsx scripts/verify-rpc-phase-timing.ts
       - run: npx tsx scripts/verify-shell-release-wakeup.ts
       - uses: actions/setup-python@v5
         with:
@@ -54,6 +55,7 @@ jobs:
       - run: npm run build
       - run: npm run verify:shell-exec-settlement
       - run: npx tsx scripts/verify-service-admission.ts
+      - run: npx tsx scripts/verify-rpc-phase-timing.ts
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

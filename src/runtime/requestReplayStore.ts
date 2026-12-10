@@ -287,7 +287,6 @@ async function ensureDir(): Promise<void> {
 }
 
 async function loadOrCreateKey(): Promise<Buffer> {
-  await fs.mkdir(path.dirname(keyPath()), { recursive: true, mode: 0o700 });
   try {
     const encoded = (await fs.readFile(keyPath(), "utf8")).trim();
     const key = Buffer.from(encoded, "base64");
@@ -300,6 +299,9 @@ async function loadOrCreateKey(): Promise<Buffer> {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 
+  // Existing keys need no parent-directory creation. Keep the original
+  // exclusive-create behavior for a genuinely missing key.
+  await fs.mkdir(path.dirname(keyPath()), { recursive: true, mode: 0o700 });
   const key = randomBytes(32);
   try {
     await fs.writeFile(keyPath(), key.toString("base64") + "\n", {
@@ -445,6 +447,7 @@ async function writeRecord(record: RuntimeRequestReplayRecord): Promise<void> {
       : tombstonePathFromStorageId(parsed.storageId);
   const temp =
     target + "." + process.pid + "." + randomUUID() + ".tmp";
+  let renamed = false;
   try {
     await fs.writeFile(
       temp,
@@ -456,13 +459,18 @@ async function writeRecord(record: RuntimeRequestReplayRecord): Promise<void> {
       },
     );
     await fs.rename(temp, target);
-    await fs.chmod(target, 0o600).catch(() => undefined);
-    await fs.rm(staleTarget, { force: true }).catch(() => undefined);
+    renamed = true;
+    // Both operate on distinct paths after the atomic commit. Await both
+    // before returning, just as before; no change to the replay boundary.
+    await Promise.all([
+      fs.chmod(target, 0o600).catch(() => undefined),
+      fs.rm(staleTarget, { force: true }).catch(() => undefined),
+    ]);
     // Moving a terminal state to its permanent tombstone changes both
     // capacity categories; do not reuse the previous snapshot.
     if (parsed.state === "expired") recordCountCache = null;
   } finally {
-    await fs.rm(temp, { force: true }).catch(() => undefined);
+    if (!renamed) await fs.rm(temp, { force: true }).catch(() => undefined);
   }
 }
 

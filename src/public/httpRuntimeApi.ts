@@ -224,6 +224,36 @@ export function registerRuntimeHttpApi(
 
     let sessionId: string | undefined;
     let requestFinished = false;
+    let cancellationRegistered = false;
+    let sessionRegistered = false;
+    const rpcStartedAt = performance.now();
+    let accessMs = 0, operationMs = 0, replayScopeMs = 0;
+    let accessObserved = false, operationObserved = false, replayObserved = false;
+    let authenticated = false;
+    const timing = () => {
+      if (!authenticated || res.headersSent) return;
+      const metric = (name: string, ms: number) =>
+        name + ";dur=" + Math.max(0, ms).toFixed(2);
+      res.setHeader("Server-Timing", [
+        metric("owl-runtime-total", performance.now() - rpcStartedAt),
+        ...(accessObserved ? [metric("owl-runtime-access", accessMs)] : []),
+        ...(operationObserved ? [metric("owl-runtime-operation", operationMs)] : []),
+        ...(replayObserved ? [metric("owl-runtime-replay-scope", replayScopeMs),
+          metric("owl-runtime-replay-overhead", replayScopeMs - accessMs - operationMs)] : []),
+      ].join(", "));
+    };
+    const finishRegistration = () => {
+      // A rejected duplicate request must not unregister the first request;
+      // an RPC error must not decrement the active session count twice.
+      if (cancellationRegistered) {
+        cancellationRegistered = false;
+        runtimeRequestCancellationRegistry.finish(requestId);
+      }
+      if (sessionRegistered && sessionId) {
+        sessionRegistered = false;
+        runtimeSessionManager.endCall(sessionId);
+      }
+    };
 
     try {
       if (!apiTokenAuthorized(req)) {
@@ -231,6 +261,7 @@ export function registerRuntimeHttpApi(
         return;
       }
 
+      authenticated = true;
       sessionId = logicalSessionId(req);
       const parsed = rpcRequestSchema.parse(req.body);
       const idempotencyKey = requestIdempotencyKey(req);
@@ -243,6 +274,7 @@ export function registerRuntimeHttpApi(
         sessionId,
         method: parsed.method,
       });
+      cancellationRegistered = true;
 
       const cancelForDisconnect = () => {
         if (requestFinished || !sessionId) return;
@@ -266,25 +298,25 @@ export function registerRuntimeHttpApi(
         sessionId,
         runtimeSessionMetadata(req),
       );
+      sessionRegistered = true;
 
       try {
         const invoke = async () => {
           if (requiresRuntimeAccess(parsed.method)) {
-            await assertRuntimeAccessAllowed();
+            const started = performance.now();
+            try { await assertRuntimeAccessAllowed(); }
+            finally { accessObserved = true; accessMs += performance.now() - started; }
           }
-          return await withExecutionContext(
-            {
-              sessionId: sessionId!,
-              requestId,
-              origin: "api",
-            },
-            async () =>
-              await invokeRuntimeRpc(
-                client,
-                parsed.method,
-                parsed.params,
-              ),
-          );
+          const started = performance.now();
+          try {
+            return await withExecutionContext(
+              { sessionId: sessionId!, requestId, origin: "api" },
+              async () => await invokeRuntimeRpc(client, parsed.method, parsed.params),
+            );
+          } finally {
+            operationObserved = true;
+            operationMs += performance.now() - started;
+          }
         };
 
         const replay = await withCancellationSignal(
@@ -297,7 +329,8 @@ export function registerRuntimeHttpApi(
                 originalRequestId: requestId,
               };
             }
-            return await withRuntimeRequestReplay(
+            const replayStarted = performance.now();
+            try { return await withRuntimeRequestReplay(
               {
                 sessionId: sessionId!,
                 idempotencyKey,
@@ -306,7 +339,7 @@ export function registerRuntimeHttpApi(
                 requestId,
               },
               invoke,
-            );
+            ); } finally { replayObserved = true; replayScopeMs = performance.now() - replayStarted; }
           },
         );
         const result = replay.result;
@@ -329,6 +362,7 @@ export function registerRuntimeHttpApi(
         }
 
         requestFinished = true;
+        timing();
         res.json({
           ok: true,
           apiVersion: RUNTIME_PUBLIC_API_VERSION,
@@ -338,16 +372,15 @@ export function registerRuntimeHttpApi(
         });
       } finally {
         requestFinished = true;
-        runtimeRequestCancellationRegistry.finish(requestId);
-        runtimeSessionManager.endCall(sessionId);
+        finishRegistration();
         req.removeListener("aborted", cancelForDisconnect);
       }
     } catch (error) {
       requestFinished = true;
-      runtimeRequestCancellationRegistry.finish(requestId);
-      if (sessionId) runtimeSessionManager.endCall(sessionId);
+      finishRegistration();
 
       if (res.headersSent || res.destroyed) return;
+      timing();
 
       const message =
         error instanceof Error ? error.message : String(error);
