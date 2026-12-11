@@ -3780,6 +3780,6 @@ export async function getCapabilityManifest(goal = "") {
     primitives: getPrimitiveCatalog(),
     providers: await getProviderStatuses(),
     guidance:
-      "Prefer a matching L2 Skill for known workflows. Use the L1 Primitive ISA for novel composition. Treat sys.exec as a privileged escape hatch, and use routed L0.5 Actions only for debugging or compatibility.",
+      "Prefer a matching L2 Skill for known workflows. Use the L1 Primitive ISA for novel composition. For native desktop tasks, inspect providers.desktop.operations (the desktop entry in providers) before selecting an op. Catalog presence is not live support or consent. Observe the exact application and target, prefer semantic actions, use vision and coordinates only with authorization and fresh observations, and verify outcomes before any retry. Do not switch to another MCP or shell to bypass a native Provider permission or unsupported operation. Treat sys.exec as a privileged escape hatch, and use routed L0.5 Actions only for debugging or compatibility.",
   };
 }

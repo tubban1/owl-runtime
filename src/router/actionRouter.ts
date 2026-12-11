@@ -46,6 +46,7 @@ import {
 } from "../tools/transactionOps.js";
 import { browserProvider } from "../providers/browserProvider.js";
 import { desktopProvider } from "../providers/desktopProvider.js";
+import {desktopCoordinateClickSchema,desktopGestureSchema} from "../providers/desktopGestureContract.js";
 import { getProviderStatuses } from "../providers/registry.js";
 import { mockPublishEffect, inspectMockPublish } from "../providers/publishMockProvider.js";
 import {officialUploadPilot,inspectOfficialPilot} from "../providers/publishOfficialProvider.js";
@@ -616,9 +617,19 @@ const actions = {
   "desktop.click": {
     provider: "desktop",
     description: "Click a local screen coordinate; Windows prefers UI Automation and requires explicit consent for physical pointer fallback.",
-    schema: z.object({ x: z.number().min(0), y: z.number().min(0) }),
+    schema: desktopCoordinateClickSchema,
     destructive: true,
-    run: ({ x, y }: any) => desktopProvider.click(x, y),
+    run: ({ x, y, ...options }: any) => desktopProvider.click(x, y, options),
+  },
+  "desktop.pointer_gesture": {
+    provider:"desktop",description:"Bounded target-validated pointer movement, scroll, drag or press-and-release.",
+    schema:desktopGestureSchema,destructive:true,
+    run: args=>desktopProvider.pointerGesture(args),
+  },
+  "desktop.windows": {
+    provider:"desktop",description:"Enumerate native window references for exact application targets.",
+    schema:z.object({app_name:z.string().min(1).optional()}).strict(),
+    run:({app_name}:any)=>desktopProvider.windows(app_name),
   },
   "desktop.type": {
     provider: "desktop",
@@ -720,10 +731,10 @@ const actions = {
     description: "Capture a rectangular local desktop screen region.",
     schema: z.object({
       path: z.string(),
-      x: z.number().min(0),
-      y: z.number().min(0),
-      width: z.number().positive(),
-      height: z.number().positive(),
+      x: z.number().finite().min(-1000000).max(1000000),
+      y: z.number().finite().min(-1000000).max(1000000),
+      width: z.number().positive().max(100000),
+      height: z.number().positive().max(100000),
     }),
     run: ({ path, x, y, width, height }: any) =>
       desktopProvider.screenshotRegion(path, x, y, width, height),

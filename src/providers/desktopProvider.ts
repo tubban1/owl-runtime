@@ -11,6 +11,8 @@ import { envFlag } from "../security/capabilities.js";
 import { windowsGuiAction, windowsGuiModeStatus } from "./windowsGuiHelper.js";
 import { assertAllowedTargetPath } from "../security/pathGuard.js";
 import type { ComputerProvider, ProviderStatus } from "./types.js";
+import type {DesktopClickOptions,DesktopGesture} from "./desktopGestureContract.js";
+import {issueNativeWindowReferences,validateNativeWindowReference} from "./nativeWindowReferences.js";
 
 export type DesktopUiElement = {
   index: number;
@@ -228,7 +230,7 @@ async function sendHelperRequestOnce(
 
     const timer = setTimeout(() => {
       finishError(
-        new Error(`OWL LAB Helper timed out during ${action}.`),
+        Object.assign(new Error(`OWL LAB Helper timed out during ${action}; outcome may be uncertain.`),{code:"DESKTOP_HELPER_TIMEOUT_UNCERTAIN"}),
       );
     }, timeoutMs);
 
@@ -239,6 +241,11 @@ async function sendHelperRequestOnce(
     socket.on("data", (chunk) => {
       buffer += chunk;
       const newline = buffer.indexOf("\n");
+      if (Buffer.byteLength(buffer,"utf8") > 16*1024*1024) {
+        clearTimeout(timer);
+        finishError(Object.assign(Error("Native helper response exceeds 16 MiB."),{code:"DESKTOP_HELPER_RESPONSE_TOO_LARGE"}));
+        return;
+      }
       if (newline < 0) return;
 
       clearTimeout(timer);
@@ -250,10 +257,9 @@ async function sendHelperRequestOnce(
         const payload = JSON.parse(buffer.slice(0, newline));
         if (!payload?.ok) {
           reject(
-            new Error(
-              payload?.error ||
-                `OWL LAB Helper failed during ${action}.`,
-            ),
+            Object.assign(new Error(payload?.error || `OWL LAB Helper failed during ${action}.`),{
+              code:typeof payload?.error==="string"&&/^DESKTOP_[A-Z_]+$/.test(payload.error)?payload.error:"DESKTOP_HELPER_ACTION_FAILED",
+            }),
           );
           return;
         }
@@ -753,32 +759,34 @@ class DesktopProvider implements ComputerProvider {
 
   async clickElement(query: string, appName?: string, matchIndex = 0) {
     requireDesktopEnabled();
-    const result = await this.uiFind(query, appName, matchIndex + 1, 700);
-    const element = result.matches[matchIndex];
-    if (!element) {
-      throw new Error(
-        `No accessible UI element matching "${query}" was found in ${result.app}.`,
-      );
-    }
-    if (
-      element.x == null ||
-      element.y == null ||
-      element.width == null ||
-      element.height == null
-    ) {
-      throw new Error(
-        `Matched UI element "${query}" has no usable screen geometry.`,
-      );
-    }
-
-    const x = Math.round(element.x + Math.max(element.width, 1) / 2);
-    const y = Math.round(element.y + Math.max(element.height, 1) / 2);
-    await this.click(x, y);
-    return { app: result.app, query, matchIndex, x, y, element };
+    await this.requireNativeDesktopProtocol();
+    return helperRequest("click_element",{query,app_name:appName,match_index:matchIndex});
   }
 
-  async click(x: number, y: number) {
+  async requireNativeDesktopProtocol() {
+    const status=await this.helperStatus();
+    if(status?.nativeDesktopProtocol!==2)
+      throw Object.assign(Error("DESKTOP_NATIVE_HELPER_VERSION_MISMATCH: install the matching native helper through OWL release management."),{code:"DESKTOP_NATIVE_HELPER_VERSION_MISMATCH"});
+  }
+
+  async windows(appName?:string) {
+    await this.requireNativeDesktopProtocol();
+    return issueNativeWindowReferences(await helperRequest("window_refs",{app_name:appName}));
+  }
+
+  async pointerGesture(args:DesktopGesture) {
+    validateNativeWindowReference(args.target);
+    await this.requireNativeDesktopProtocol();
+    return helperRequest("pointer_gesture",args,{timeoutMs:5000});
+  }
+
+  async click(x: number, y: number, options:DesktopClickOptions={}) {
     requireDesktopEnabled();
+    if(options.target){
+      validateNativeWindowReference(options.target);
+      await this.requireNativeDesktopProtocol();
+      return helperRequest("pointer_gesture",{...options,kind:"click",point:{x,y}},{timeoutMs:5000});
+    }
     return await helperOrFallback(
       "click",
       { x: Math.round(x), y: Math.round(y) },
@@ -1072,11 +1080,8 @@ class DesktopProvider implements ComputerProvider {
   ) {
     requireDesktopEnabled();
     if (helperMode() !== "disabled" && (await helperInstalled())) {
-      try {
-        return await helperRequest("key", { key, modifiers });
-      } catch (error) {
-        if (helperMode() === "required") throw error;
-      }
+      // An uncertain native dispatch is never permission to replay a key.
+      return await helperRequest("key", { key, modifiers });
     }
 
     const keyCodes: Record<string, number> = {
@@ -1255,6 +1260,10 @@ class WindowsDesktopProvider extends DesktopProvider {
         helperMode: info.helperMode,
         helperInstalled: info.helperInstalled,
         componentVerified: info.componentVerified,
+        nativeDesktopProtocol:info.nativeDesktopProtocol,
+        configuredRead: info.configuredRead,
+        configuredSemanticInput: info.configuredSemanticInput,
+        configuredForegroundInput: info.configuredForegroundInput,
         nativeInput: info.semanticInput,
         foregroundInput: info.foregroundInput,
         clipboard: info.semanticInput,
@@ -1310,7 +1319,15 @@ class WindowsDesktopProvider extends DesktopProvider {
     // center-coordinate fallback and does not steal the user's mouse.
     return windowsGuiAction("click_element", { query, appName, matchIndex });
   }
-  override async click(x: number, y: number) {
+  override async windows(appName?:string) {
+    return issueNativeWindowReferences(await windowsGuiAction("window_refs",{appName}));
+  }
+  override async pointerGesture(args:DesktopGesture) {
+    validateNativeWindowReference(args.target);
+    return windowsGuiAction("pointer_gesture",args);
+  }
+  override async click(x: number, y: number, options:DesktopClickOptions={}) {
+    if(options.target){validateNativeWindowReference(options.target);return windowsGuiAction("pointer_gesture",{...options,kind:"click",point:{x,y}});}
     if (!Number.isFinite(x) || !Number.isFinite(y)) throw Error("WINDOWS_GUI_INVALID_COORDINATE");
     // Native helper tries UIA semantic invocation first. Only a separately
     // authorized foreground input mode may move the physical cursor.

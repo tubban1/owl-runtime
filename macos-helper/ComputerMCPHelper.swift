@@ -61,6 +61,7 @@ func helperStatus(prompt: Bool = false) -> [String: Any] {
         "executable": CommandLine.arguments.first ?? "",
         "pid": ProcessInfo.processInfo.processIdentifier,
         "accessibilityTrusted": accessibilityTrusted(prompt: prompt),
+        "nativeDesktopProtocol": 2,
         "screenCaptureAllowed": screenCaptureAllowed(request: false),
         "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
     ]
@@ -181,6 +182,45 @@ func uiTree(appName: String?, maxElements: Int, maxDepth: Int) throws -> [[Strin
     return results
 }
 
+// Semantic action is performed on the re-resolved accessibility element, never
+// on its center coordinate. Ambiguous or incomplete search fails closed.
+func pressAccessibleElement(_ args: [String: Any]) throws -> [String: Any] {
+    guard let query = getString(args,"query"), !query.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+          let name = getString(args,"app_name"), !name.isEmpty else {
+        throw HelperError(message:"DESKTOP_EXPLICIT_APP_REQUIRED")
+    }
+    let (app, root) = try applicationElement(named:name)
+    guard app.localizedName?.caseInsensitiveCompare(name) == .orderedSame ||
+          app.bundleIdentifier?.caseInsensitiveCompare(name) == .orderedSame,
+          let window = focusedWindow(root) else { throw HelperError(message:"DESKTOP_TARGET_NOT_FOUND") }
+    var queue: [AXUIElement] = [window]
+    var matches: [AXUIElement] = []
+    var cursor = 0
+    let needle = query.lowercased()
+    while cursor < queue.count && cursor < 1000 {
+        let item = queue[cursor]; cursor += 1
+        let labels = [kAXTitleAttribute,kAXDescriptionAttribute,kAXRoleAttribute].map { axString(copyAX(item,$0 as String)).lowercased() }
+        var actions: CFArray?
+        if labels.contains(needle), AXUIElementCopyActionNames(item,&actions) == .success,
+           (actions as? [String])?.contains(kAXPressAction as String) == true { matches.append(item) }
+        if let children = copyAX(item,kAXChildrenAttribute as String) as? [AXUIElement] {
+            if queue.count + children.count > 1000 { throw HelperError(message:"DESKTOP_UI_QUERY_INCOMPLETE") }
+            queue.append(contentsOf:children)
+        }
+    }
+    guard cursor == queue.count, matches.count == 1, (getInt(args,"match_index") ?? 0) == 0 else {
+        throw HelperError(message:"DESKTOP_ELEMENT_MISSING_OR_AMBIGUOUS")
+    }
+    let item = matches[0]
+    guard let enabled = copyAX(item,kAXEnabledAttribute as String), axString(enabled) == "true",
+          let currentWindow = focusedWindow(root), CFEqual(window,currentWindow) else {
+        throw HelperError(message:"DESKTOP_ELEMENT_STALE_OR_DISABLED")
+    }
+    let status = AXUIElementPerformAction(item,kAXPressAction as CFString)
+    guard status == .success else { throw HelperError(message:"DESKTOP_SEMANTIC_OUTCOME_UNCERTAIN") }
+    return ["app":app.localizedName ?? name,"pid":app.processIdentifier,"method":"accessibility-press","dispatched":true,"businessOutcomeVerified":false]
+}
+
 func launchApp(_ name: String) throws {
     if let app = runningApp(named: name) {
         app.activate(options: [])
@@ -210,6 +250,202 @@ func sendMouseClick(x: Double, y: Double) throws {
     down.post(tap: .cghidEventTap)
     usleep(30_000)
     up.post(tap: .cghidEventTap)
+}
+
+
+ // Window references use OS identity, not title matching. Geometry is in
+ // CoreGraphics desktop points (not screenshot pixels).
+func nativeWindowRows(onScreenOnly: Bool) throws -> [[String: Any]] {
+    guard screenCaptureAllowed(request: false) else {
+        throw HelperError(message: "DESKTOP_SCREEN_PERMISSION_REQUIRED")
+    }
+    let options: CGWindowListOption = onScreenOnly ? [.optionOnScreenOnly, .excludeDesktopElements] : [.optionAll, .excludeDesktopElements]
+    guard let rows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+        throw HelperError(message: "DESKTOP_WINDOW_ENUMERATION_FAILED")
+    }
+    return rows
+}
+func windowRect(_ row: [String: Any]) -> CGRect? {
+    guard let bounds = row[kCGWindowBounds as String] as? NSDictionary else { return nil }
+    return CGRect(dictionaryRepresentation: bounds)
+}
+func windowPID(_ row: [String: Any]) -> pid_t? {
+    return (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value
+}
+func windowNumber(_ row: [String: Any]) -> UInt32? {
+    return (row[kCGWindowNumber as String] as? NSNumber)?.uint32Value
+}
+func processStart(_ app: NSRunningApplication) -> String? {
+    guard let date = app.launchDate else { return nil }
+    return String(Int64(date.timeIntervalSince1970 * 1000))
+}
+func nativeWindowReferences(_ name: String?) throws -> [String: Any] {
+    let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    var windows: [[String: Any]] = []
+    for row in try nativeWindowRows(onScreenOnly: true) {
+        guard let pid = windowPID(row), let id = windowNumber(row),
+              let rect = windowRect(row), rect.width > 0, rect.height > 0,
+              let app = NSRunningApplication(processIdentifier: pid), let start = processStart(app),
+              ((row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0 else { continue }
+        if let name, !name.isEmpty,
+           app.localizedName?.caseInsensitiveCompare(name) != .orderedSame,
+           app.bundleIdentifier?.caseInsensitiveCompare(name) != .orderedSame { continue }
+        let bounds: [String: Any] = ["x": rect.origin.x, "y": rect.origin.y, "width": rect.width, "height": rect.height]
+        let target: [String: Any] = ["pid": pid, "window_id": String(id), "process_start": start, "bounds": bounds]
+        windows.append(["app": app.localizedName ?? "", "title": row[kCGWindowName as String] as? String ?? "",
+                        "bundleIdentifier": app.bundleIdentifier ?? "", "target": target,
+                        "frontmost": foreground == pid, "visible": true,
+                        "layer": (row[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0])
+        if windows.count >= 200 { break }
+    }
+    return ["windows": windows, "coordinateSpace": "desktop", "coordinateUnit": "coregraphics-point", "visibleWindowsOnly": true, "truncated": windows.count >= 200]
+}
+func pointerPoint(_ raw: Any?) throws -> CGPoint {
+    let data = asDict(raw)
+    guard let x = getDouble(data, "x"), let y = getDouble(data, "y"),
+          x.isFinite, y.isFinite, abs(x) <= 1_000_000, abs(y) <= 1_000_000 else {
+        throw HelperError(message: "DESKTOP_INVALID_COORDINATE")
+    }
+    return CGPoint(x: x, y: y)
+}
+func validatePointerTarget(_ target: [String: Any], point: CGPoint) throws {
+    guard let pid = getInt(target, "pid"), pid > 0, pid <= Int(Int32.max),
+          let idString = getString(target, "window_id"), let id = UInt32(idString),
+          let start = getString(target, "process_start"),
+          let app = NSRunningApplication(processIdentifier: pid_t(pid)),
+          processStart(app) == start,
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == pid_t(pid) else {
+        throw HelperError(message: "DESKTOP_TARGET_STALE_OR_NOT_FOREGROUND")
+    }
+    let b = asDict(target["bounds"])
+    guard let x = getDouble(b,"x"), let y = getDouble(b,"y"),
+          let w = getDouble(b,"width"), let h = getDouble(b,"height"),
+          [x,y,w,h].allSatisfy({ $0.isFinite }), w > 0, h > 0 else {
+        throw HelperError(message: "DESKTOP_TARGET_INVALID")
+    }
+    let rows = try nativeWindowRows(onScreenOnly: true)
+    guard let row = rows.first(where: { windowNumber($0) == id && windowPID($0) == pid_t(pid) }),
+          let rect = windowRect(row),
+          abs(rect.origin.x-x) <= 0.5, abs(rect.origin.y-y) <= 0.5,
+          abs(rect.width-w) <= 0.5, abs(rect.height-h) <= 0.5,
+          rect.contains(point) else { throw HelperError(message: "DESKTOP_TARGET_GEOMETRY_CHANGED") }
+    // CGWindow list is front-to-back. Do not click through another window or
+    // a newly opened menu/dialog. A new observation is required.
+    guard let hit = rows.first(where: {
+        ((($0[kCGWindowAlpha as String] as? NSNumber)?.doubleValue) ?? 1) > 0 &&
+        windowRect($0)?.contains(point) == true
+    }), windowNumber(hit) == id, windowPID(hit) == pid_t(pid) else {
+        throw HelperError(message: "DESKTOP_TARGET_OCCLUDED_OR_CHANGED")
+    }
+}
+func pointerFlags(_ raw: Any?) throws -> CGEventFlags {
+    let mods = raw as? [String] ?? []
+    guard mods.count <= 4, Set(mods).count == mods.count else { throw HelperError(message:"DESKTOP_INVALID_MODIFIER") }
+    var flags: CGEventFlags = []
+    for m in mods {
+        switch m {
+        case "command": flags.insert(.maskCommand)
+        case "option": flags.insert(.maskAlternate)
+        case "control": flags.insert(.maskControl)
+        case "shift": flags.insert(.maskShift)
+        default: throw HelperError(message:"DESKTOP_INVALID_MODIFIER")
+        }
+    }
+    return flags
+}
+func pointerGesture(_ args: [String: Any]) throws -> [String: Any] {
+    guard accessibilityTrusted(prompt: false) else { throw HelperError(message: "DESKTOP_ACCESSIBILITY_PERMISSION_REQUIRED") }
+    guard getString(args,"coordinate_space") == "desktop",
+          let kind = getString(args,"kind"),
+          ["click","move","scroll","drag","hold"].contains(kind) else {
+        throw HelperError(message:"DESKTOP_INVALID_POINTER_GESTURE")
+    }
+    let target = asDict(args["target"])
+    let flags = try pointerFlags(args["modifiers"])
+    let buttonName = getString(args,"button") ?? "left"
+    let button: CGMouseButton
+    let downType, upType, dragType: CGEventType
+    switch buttonName {
+    case "left": button = .left; downType = .leftMouseDown; upType = .leftMouseUp; dragType = .leftMouseDragged
+    case "right": button = .right; downType = .rightMouseDown; upType = .rightMouseUp; dragType = .rightMouseDragged
+    case "middle": button = .center; downType = .otherMouseDown; upType = .otherMouseUp; dragType = .otherMouseDragged
+    default: throw HelperError(message:"DESKTOP_INVALID_POINTER_BUTTON")
+    }
+    let heldFlags=CGEventSource.flagsState(.combinedSessionState)
+    guard heldFlags.intersection([.maskCommand,.maskAlternate,.maskControl,.maskShift]).isEmpty else {
+        throw HelperError(message:"DESKTOP_USER_MODIFIER_HELD")
+    }
+    if [CGMouseButton.left,.right,.center].contains(where: { CGEventSource.buttonState(.combinedSessionState, button: $0) }) {
+        throw HelperError(message:"DESKTOP_POINTER_ALREADY_HELD")
+    }
+    let path = kind == "drag" ? try (args["path"] as? [Any] ?? []).map(pointerPoint) : [try pointerPoint(args["point"])]
+    guard !path.isEmpty, path.count <= 32, kind != "drag" || path.count >= 2 else { throw HelperError(message:"DESKTOP_INVALID_POINTER_PATH") }
+    for point in path { try validatePointerTarget(target, point: point) }
+    func event(_ type: CGEventType, _ point: CGPoint, count: Int = 1) throws -> CGEvent {
+        guard let event = CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:point,mouseButton:button) else {
+            throw HelperError(message:"DESKTOP_POINTER_EVENT_CREATION_FAILED")
+        }
+        event.flags = flags
+        event.setIntegerValueField(.mouseEventClickState,value:Int64(count))
+        return event
+    }
+    var dispatched = false
+    var last = path[0]
+    do {
+        if kind == "move" {
+            let ms = getInt(args,"dwell_ms") ?? 0
+            guard ms >= 0 && ms <= 1000 else { throw HelperError(message:"DESKTOP_POINTER_DURATION_INVALID") }
+            try validatePointerTarget(target,point:last)
+            try event(.mouseMoved,last).post(tap:.cghidEventTap); dispatched = true
+            usleep(useconds_t(ms*1000))
+        } else if kind == "scroll" {
+            let dx = getInt(args,"delta_x") ?? 0, dy = getInt(args,"delta_y") ?? 0
+            let unit = getString(args,"unit") ?? ""
+            guard dx >= -1200 && dx <= 1200 && dy >= -1200 && dy <= 1200, dx != 0 || dy != 0, ["line","pixel"].contains(unit),
+                  let scroll = CGEvent(scrollWheelEvent2Source:nil,units:unit == "pixel" ? .pixel : .line,
+                    wheelCount:2,wheel1:Int32(dy),wheel2:Int32(dx),wheel3:0) else {
+                throw HelperError(message:"DESKTOP_INVALID_SCROLL")
+            }
+            scroll.flags = flags; scroll.location = last
+            try validatePointerTarget(target,point:last)
+            try event(.mouseMoved,last).post(tap:.cghidEventTap); dispatched = true
+            try validatePointerTarget(target,point:last)
+            scroll.post(tap:.cghidEventTap)
+        } else if kind == "click" {
+            let count = getInt(args,"click_count") ?? 1
+            guard count >= 1 && count <= 3 else { throw HelperError(message:"DESKTOP_INVALID_CLICK_COUNT") }
+            for index in 1...count {
+                let down = try event(downType,last,count:index), up = try event(upType,last,count:index)
+                try validatePointerTarget(target,point:last)
+                down.post(tap:.cghidEventTap); dispatched = true
+                usleep(20_000); up.post(tap:.cghidEventTap)
+                if index < count { usleep(70_000) }
+            }
+        } else {
+            let ms = kind == "hold" ? (getInt(args,"hold_ms") ?? 0) : (getInt(args,"step_ms") ?? 20)
+            guard kind == "hold" ? (ms >= 20 && ms <= 1000) : (ms >= 10 && ms <= 40) else {
+                throw HelperError(message:"DESKTOP_POINTER_DURATION_INVALID")
+            }
+            let down = try event(downType,last)
+            let release = try event(upType,last)
+            try validatePointerTarget(target,point:last)
+            down.post(tap:.cghidEventTap); dispatched = true
+            // Every locally dispatched down has a preconstructed release.
+            defer { release.location = last; release.post(tap:.cghidEventTap) }
+            if kind == "hold" { usleep(useconds_t(ms*1000)); try validatePointerTarget(target,point:last) }
+            else {
+                for point in path.dropFirst() {
+                    try validatePointerTarget(target,point:point)
+                    try event(dragType,point).post(tap:.cghidEventTap)
+                    last = point; usleep(useconds_t(ms*1000))
+                }
+            }
+        }
+    } catch {
+        if dispatched { throw HelperError(message:"DESKTOP_POINTER_OUTCOME_UNCERTAIN") }
+        throw error
+    }
+    return ["dispatched":true,"kind":kind,"method":"coregraphics","target":target,"coordinateUnit":"coregraphics-point","businessOutcomeVerified":false]
 }
 
 func keyCode(_ key: String) -> CGKeyCode? {
@@ -615,6 +851,12 @@ func handle(_ request: [String: Any]) throws -> Any {
         try launchApp(name)
         return ["app": name, "activated": true]
 
+    case "window_refs":
+        return try nativeWindowReferences(getString(args,"app_name"))
+
+    case "pointer_gesture":
+        return try pointerGesture(args)
+
     case "window_bounds":
         let name = getString(args, "app_name")
         let (app, appElement) = try applicationElement(named: name)
@@ -671,6 +913,9 @@ func handle(_ request: [String: Any]) throws -> Any {
             "scanned": records.count,
             "truncated": records.count >= maxElements
         ]
+
+    case "click_element":
+        return try pressAccessibleElement(args)
 
     case "click":
         guard let x = getDouble(args, "x"), let y = getDouble(args, "y") else {

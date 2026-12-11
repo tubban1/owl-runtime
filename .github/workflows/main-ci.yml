@@ -23,6 +23,10 @@ jobs:
           node-version: 22.23.3
           cache: npm
       - run: npm ci
+      - run: npx tsx scripts/verify-native-desktop-contract.ts
+        env:
+          OWL_RUNTIME_MODE: test
+          OWL_RUNTIME_ACCESS_MODE: compat
       - run: npm run build
       # Fail before synthetic tests can accidentally target a live state root.
       - run: npm run verify:state-isolation
@@ -52,6 +56,10 @@ jobs:
           node-version: 22.23.3
           cache: npm
       - run: npm ci
+      - run: npx tsx scripts/verify-native-desktop-contract.ts
+        env:
+          OWL_RUNTIME_MODE: test
+          OWL_RUNTIME_ACCESS_MODE: compat
       - run: npm run build
       - run: npm run verify:shell-exec-settlement
       - run: npx tsx scripts/verify-service-admission.ts

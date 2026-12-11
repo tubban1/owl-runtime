@@ -50,6 +50,7 @@ internal static class OWLHelper {
 
   [STAThread] static int Main(string[] args) {
     try {
+      try{SetProcessDpiAwarenessContext(new IntPtr(-4));}catch{}
       if(args.Length==1 && args[0]=="--selftest") {Respond(Selftest());return 0;}
       if(args.Length!=1 || args[0]!="--request-stdin")throw new InvalidOperationException("HELPER_PROTOCOL_REQUIRED");
       string line=Console.In.ReadLine();
@@ -57,7 +58,7 @@ internal static class OWLHelper {
       var req=Json.Deserialize<Dictionary<string,object>>(line);
       if(req==null||!req.ContainsKey("action"))throw new InvalidOperationException("HELPER_INVALID_REQUEST");
       string action=Str(req,"action");
-      bool mutates=action=="click"||action=="click_element"||action=="type"||action=="key"||action=="open_app"||action=="clipboard_write"||action=="clipboard_read"||action=="clipboard_info";
+      bool mutates=action=="pointer_gesture"||action=="click"||action=="click_element"||action=="type"||action=="key"||action=="open_app"||action=="clipboard_write"||action=="clipboard_read"||action=="clipboard_info";
       if(!ReadGranted)throw new InvalidOperationException("WINDOWS_GUI_NOT_AUTHORIZED");
       if(mutates && !InputGranted)throw new InvalidOperationException("WINDOWS_GUI_INPUT_NOT_AUTHORIZED");
       var result=Dispatch(req,action);
@@ -223,10 +224,190 @@ internal static class OWLHelper {
       default:throw new InvalidOperationException("WINDOWS_GUI_INVALID_MODIFIER");
     }
   }
+
+  // Only the currently observed OS window identity may receive physical
+  // pointer input. These paths are separate from background UIA Invoke.
+  [StructLayout(LayoutKind.Sequential)] private struct NativePoint { public int X,Y; }
+  [StructLayout(LayoutKind.Sequential)] private struct NativeRect { public int Left,Top,Right,Bottom; }
+  private delegate bool EnumWindowCallback(IntPtr hwnd,IntPtr param);
+  [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowCallback callback,IntPtr param);
+  [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+  [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+  [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd,out NativeRect rect);
+  [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(NativePoint point);
+  [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd,uint flags);
+  [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+  [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+  [DllImport("user32.dll")] private static extern IntPtr GetThreadDpiAwarenessContext();
+  [DllImport("user32.dll")] private static extern int GetAwarenessFromDpiAwarenessContext(IntPtr context);
+  private static bool PerMonitorDpi(){
+    try{return GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext())==2;}
+    catch{return false;}
+  }
+  private static void RequirePhysicalDpi(){
+    if(!PerMonitorDpi())throw new InvalidOperationException("WINDOWS_GUI_DPI_CONTEXT_UNAVAILABLE");
+  }
+  private static IDictionary<string,object> Dict(object raw){
+    var value=raw as IDictionary<string,object>;
+    if(value==null)throw new InvalidOperationException("WINDOWS_GUI_INVALID_POINTER_TARGET");
+    return value;
+  }
+  private static string Started(Process process){
+    return process.StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture);
+  }
+  private static Dictionary<string,object> NativeBounds(NativeRect r){
+    return new Dictionary<string,object>{{"x",r.Left},{"y",r.Top},{"width",r.Right-r.Left},{"height",r.Bottom-r.Top}};
+  }
+  private static object WindowRefs(string name){
+    RequireDefaultDesktop();RequirePhysicalDpi();
+    var rows=new List<object>();
+    IntPtr foreground=GetForegroundWindow();
+    EnumWindows((hwnd,unused)=>{
+      try{
+        if(!IsWindowVisible(hwnd)||IsIconic(hwnd))return true;
+        NativeRect rect;
+        if(!GetWindowRect(hwnd,out rect)||rect.Right<=rect.Left||rect.Bottom<=rect.Top)return true;
+        uint pid;GetWindowThreadProcessId(hwnd,out pid);
+        if(pid==0||pid>Int32.MaxValue)return true;
+        using(var proc=Process.GetProcessById((int)pid)){
+          if(proc.SessionId!=Process.GetCurrentProcess().SessionId)return true;
+          var title=new System.Text.StringBuilder(512);GetWindowText(hwnd,title,title.Capacity);
+          string label=title.ToString();
+          if(!String.IsNullOrEmpty(name)&&!String.Equals(proc.ProcessName,name,StringComparison.OrdinalIgnoreCase)&&
+             !String.Equals(label,name,StringComparison.OrdinalIgnoreCase))return true;
+          if(hwnd.ToInt64()<=0)return true;
+          var target=new Dictionary<string,object>{{"pid",(int)pid},{"window_id",hwnd.ToInt64().ToString(CultureInfo.InvariantCulture)},
+             {"process_start",Started(proc)},{"bounds",NativeBounds(rect)}};
+          rows.Add(new {app=proc.ProcessName,title=TextBound(label),target=target,frontmost=hwnd==foreground,visible=true});
+        }
+      }catch{}
+      return rows.Count<200;
+    },IntPtr.Zero);
+    return new {windows=rows,coordinateSpace="desktop",coordinateUnit="physical-pixel",visibleWindowsOnly=true,truncated=rows.Count>=200};
+  }
+  private static NativePoint Point(object raw){
+    var p=Dict(raw);
+    if(!p.ContainsKey("x")||!p.ContainsKey("y"))throw new InvalidOperationException("WINDOWS_GUI_INVALID_COORDINATE");
+    int x=Num(p,"x"),y=Num(p,"y");
+    if(Math.Abs((long)x)>1000000||Math.Abs((long)y)>1000000)throw new InvalidOperationException("WINDOWS_GUI_INVALID_COORDINATE");
+    return new NativePoint{X=x,Y=y};
+  }
+  private static void ValidatePointerTarget(IDictionary<string,object> t,NativePoint point){
+    EnsureForeground();RequirePhysicalDpi();
+    long id;
+    int pid=Num(t,"pid");
+    if(pid<=0||!Int64.TryParse(Str(t,"window_id"),NumberStyles.None,CultureInfo.InvariantCulture,out id)||id<=0)
+      throw new InvalidOperationException("WINDOWS_GUI_INVALID_POINTER_TARGET");
+    IntPtr hwnd=new IntPtr(id);uint actualPid;
+    GetWindowThreadProcessId(hwnd,out actualPid);
+    if(actualPid!=(uint)pid||GetForegroundWindow()!=hwnd||!IsWindowVisible(hwnd)||IsIconic(hwnd))
+      throw new InvalidOperationException("WINDOWS_GUI_TARGET_STALE_OR_NOT_FOREGROUND");
+    using(var proc=Process.GetProcessById(pid)){
+      if(proc.SessionId!=Process.GetCurrentProcess().SessionId||Started(proc)!=Str(t,"process_start"))
+        throw new InvalidOperationException("WINDOWS_GUI_TARGET_STALE_OR_NOT_FOREGROUND");
+    }
+    NativeRect rect;
+    object raw;
+    if(!t.TryGetValue("bounds",out raw)||!GetWindowRect(hwnd,out rect))throw new InvalidOperationException("WINDOWS_GUI_TARGET_GEOMETRY_CHANGED");
+    var b=Dict(raw);
+    if(rect.Left!=Num(b,"x")||rect.Top!=Num(b,"y")||rect.Right-rect.Left!=Num(b,"width")||rect.Bottom-rect.Top!=Num(b,"height")||
+       point.X<rect.Left||point.X>=rect.Right||point.Y<rect.Top||point.Y>=rect.Bottom)
+       throw new InvalidOperationException("WINDOWS_GUI_TARGET_GEOMETRY_CHANGED");
+    IntPtr hit=WindowFromPoint(point);
+    if(hit==IntPtr.Zero||GetAncestor(hit,2)!=hwnd)throw new InvalidOperationException("WINDOWS_GUI_TARGET_OCCLUDED_OR_CHANGED");
+  }
+  private static bool Held(int key){return (GetAsyncKeyState(key)&0x8000)!=0;}
+  private static INPUT Wheel(uint flags,int amount){return new INPUT{type=INPUT_MOUSE,mouse=new MOUSEINPUT{dwFlags=flags,mouseData=unchecked((uint)amount)}};}
+  private static object PointerGesture(Dictionary<string,object> req){
+    EnsureForeground();RequirePhysicalDpi();
+    string kind=Str(req,"kind"),button=Str(req,"button","left");
+    if(Str(req,"coordinate_space")!="desktop"||!(kind=="click"||kind=="move"||kind=="scroll"||kind=="drag"||kind=="hold"))
+      throw new InvalidOperationException("WINDOWS_GUI_INVALID_POINTER_GESTURE");
+    uint down,up;
+    switch(button){
+      case "left":down=0x0002;up=0x0004;break;
+      case "right":down=0x0008;up=0x0010;break;
+      case "middle":down=0x0020;up=0x0040;break;
+      default:throw new InvalidOperationException("WINDOWS_GUI_INVALID_POINTER_BUTTON");
+    }
+    if(Held(1)||Held(2)||Held(4)||Held(0x10)||Held(0x11)||Held(0x12)||Held(0x5B)||Held(0x5C))
+      throw new InvalidOperationException("WINDOWS_GUI_USER_INPUT_HELD");
+    object raw;
+    if(!req.TryGetValue("target",out raw))throw new InvalidOperationException("WINDOWS_GUI_INVALID_POINTER_TARGET");
+    var target=Dict(raw);var points=new List<NativePoint>();
+    if(kind=="drag"){
+      if(!req.TryGetValue("path",out raw)||!(raw is IEnumerable)||raw is string)throw new InvalidOperationException("WINDOWS_GUI_INVALID_POINTER_PATH");
+      foreach(object item in (IEnumerable)raw){if(points.Count>=32)throw new InvalidOperationException("WINDOWS_GUI_INVALID_POINTER_PATH");points.Add(Point(item));}
+      if(points.Count<2)throw new InvalidOperationException("WINDOWS_GUI_INVALID_POINTER_PATH");
+    }else{
+      if(!req.TryGetValue("point",out raw))throw new InvalidOperationException("WINDOWS_GUI_INVALID_COORDINATE");
+      points.Add(Point(raw));
+    }
+    foreach(var pt in points)ValidatePointerTarget(target,pt);
+    var mods=new List<ushort>();
+    if(req.TryGetValue("modifiers",out raw)&&raw is IEnumerable&&!(raw is string)){
+      foreach(object item in (IEnumerable)raw){
+        ushort key=Modifier(Convert.ToString(item));if(mods.Count>=4||mods.Contains(key))throw new InvalidOperationException("WINDOWS_GUI_INVALID_MODIFIER");mods.Add(key);
+      }
+    }
+    int clicks=Num(req,"click_count",1),hold=Num(req,"hold_ms"),step=Num(req,"step_ms",20),dwell=Num(req,"dwell_ms");
+    int dx=Num(req,"delta_x"),dy=Num(req,"delta_y");
+    if((kind=="click"&&(clicks<1||clicks>3))||
+       (kind=="hold"&&(hold<20||hold>1000))||
+       (kind=="drag"&&(step<10||step>40))||
+       (kind=="move"&&(dwell<0||dwell>1000)))
+      throw new InvalidOperationException("WINDOWS_GUI_POINTER_DURATION_INVALID");
+    // Windows wheel deltas are standard 120-unit detents, not pixel counts.
+    if(kind=="scroll"&&(Str(req,"unit")!="line"||Math.Abs((long)dx)>100||Math.Abs((long)dy)>100||(dx==0&&dy==0)))
+      throw new InvalidOperationException("WINDOWS_GUI_SCROLL_UNIT_OR_DELTA_UNSUPPORTED");
+    bool dispatched=false,buttonDown=false;
+    var acquired=new List<ushort>();
+    try{
+      NativePoint first=points[0];
+      if(!SetCursorPos(first.X,first.Y))throw new InvalidOperationException("WINDOWS_GUI_CURSOR_MOVE_FAILED");
+      dispatched=true;ValidatePointerTarget(target,first);
+      foreach(ushort key in mods){acquired.Add(key);Inputs(Key(key,0,0));}
+      if(kind=="move")Thread.Sleep(dwell);
+      else if(kind=="scroll"){
+        ValidatePointerTarget(target,first);
+        if(dy!=0)Inputs(Wheel(0x0800,dy*120));
+        if(dx!=0)Inputs(Wheel(0x1000,dx*120));
+      }else if(kind=="click"){
+        for(int i=0;i<clicks;i++){
+          ValidatePointerTarget(target,first);
+          buttonDown=true;Inputs(Mouse(down));Thread.Sleep(20);Inputs(Mouse(up));buttonDown=false;
+          if(i+1<clicks)Thread.Sleep(70);
+        }
+      }else{
+        ValidatePointerTarget(target,first);
+        buttonDown=true;Inputs(Mouse(down));
+        if(kind=="hold"){Thread.Sleep(hold);ValidatePointerTarget(target,first);}
+        else for(int i=1;i<points.Count;i++){
+          ValidatePointerTarget(target,points[i]);
+          if(!SetCursorPos(points[i].X,points[i].Y))throw new InvalidOperationException("WINDOWS_GUI_CURSOR_MOVE_FAILED");
+          Thread.Sleep(step);
+        }
+        Inputs(Mouse(up));buttonDown=false;
+      }
+    }catch{
+      if(dispatched)throw new InvalidOperationException("WINDOWS_GUI_POINTER_OUTCOME_UNCERTAIN");
+      throw;
+    }finally{
+      bool releaseFailed=false;
+      if(buttonDown)try{Inputs(Mouse(up));}catch{releaseFailed=true;}
+      for(int i=acquired.Count-1;i>=0;i--)try{Inputs(Key(acquired[i],0,KEYEVENTF_KEYUP));}catch{releaseFailed=true;}
+      if(releaseFailed)throw new InvalidOperationException("WINDOWS_GUI_POINTER_OUTCOME_UNCERTAIN");
+    }
+    return new {dispatched=true,kind=kind,method="foreground-sendinput",target=target,coordinateUnit="physical-pixel",businessOutcomeVerified=false};
+  }
+
   private static object Dispatch(Dictionary<string,object> req,string action){
     if(action=="status")return new {platform="win32",backend="win32-uia",readOnly=!InputGranted,
        semanticActions=InputGranted,foregroundInput=ForegroundGranted && InputGranted,
+       nativeDesktopProtocol=2,perMonitorDpi=PerMonitorDpi(),
        sessionId=Process.GetCurrentProcess().SessionId};
+    if(action=="window_refs")return WindowRefs(Str(req,"appName"));
+    if(action=="pointer_gesture")return PointerGesture(req);
     if(action=="frontmost_app"){
       var e=Foreground();return new {app=ProcessName(e),windowTitle=TextBound(e.Current.Name),bundleIdentifier=""};
     }
@@ -360,15 +541,22 @@ internal static class OWLHelper {
       if(button==null)throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_BUTTON_MISSING");
       object invoke; if(!button.TryGetCurrentPattern(InvokePattern.Pattern,out invoke))
         throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_INVOKE_UNAVAILABLE");
-      ((InvokePattern)invoke).Invoke();Application.DoEvents();
-      if(clicks!=1)throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_INVOKE_FAILED");
       var field=root.FindFirst(TreeScope.Descendants,new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Edit));
       object val; if(field==null||!field.TryGetCurrentPattern(ValuePattern.Pattern,out val))
         throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_VALUE_UNAVAILABLE");
-      ((ValuePattern)val).SetValue("OWL_SELFTEST");
-      Application.DoEvents();
-      if(t.Text!="OWL_SELFTEST")throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_VALUE_FAILED");
-      return new {ok=true,semanticInvoke=true,semanticSetValue=true,focusPreserved=previous==GetForegroundWindow(),foregroundInputExercised=false};
+      var times=new List<double>();
+      for(int i=0;i<100;i++){
+        var sw=Stopwatch.StartNew();
+        ((InvokePattern)invoke).Invoke();Application.DoEvents();
+        if(clicks!=i+1)throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_INVOKE_FAILED");
+        string expected="OWL_"+i+"_"+(char)0x4e2d+(char)0x6587+(char)0x00e9+(char)0x00fc;
+        ((ValuePattern)val).SetValue(expected);Application.DoEvents();
+        if(t.Text!=expected)throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_VALUE_FAILED");
+        if(previous!=GetForegroundWindow())throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_FOCUS_CHANGED");
+        times.Add(sw.Elapsed.TotalMilliseconds);
+      }
+      times.Sort();
+      return new {ok=true,iterations=100,semanticInvoke=true,semanticSetValue=true,focusPreserved=true,foregroundInputExercised=false,p50Ms=times[49],p95Ms=times[94]};
     }finally{f.Close();f.Dispose();}
   }
 }
