@@ -57,7 +57,10 @@ scripts/verify-native-desktop-contract.ts. Use isolated test state.
 Mac: compile/typecheck ComputerMCPHelper.swift; helper protocol 2 / bundle 1.1.0.
 Windows: scripts/windows/build-gui-helper.ps1 builds x64 executable and source/
 binary SHA256 receipt. --selftest creates only its own nonactivating form;
-100 Invoke/ValuePattern iterations check actual counter/text and foreground
-preservation. It is not a foreground gesture or production MCP acceptance.
+100 pairs of semantic target guard checks must reject the background fixture
+without changing its counter or text or activating it. This is a negative
+safety regression only. The prior direct UIA Invoke test activated the fixture;
+positive input testing requires an explicitly authorized foreground test session.
+Neither test is a production MCP acceptance.
 Installing/re-signing the Mac app may require local TCC consent; never change TCC
 database or bypass Windows local consent. Keep live Helper until safe release.

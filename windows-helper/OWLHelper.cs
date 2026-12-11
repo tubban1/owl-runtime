@@ -178,9 +178,12 @@ internal static class OWLHelper {
   // UI Automation providers may activate windows while invoking a control.
   // Semantic permission alone does not authorize changing the foreground app.
   private static void RequireSemanticTarget(AutomationElement e){
+    RequireSemanticTarget(e,ForegroundGranted);
+  }
+  private static void RequireSemanticTarget(AutomationElement e,bool foregroundAllowed){
     CheckSession(e);
     RequireDefaultDesktop();
-    if(ForegroundGranted)return;
+    if(foregroundAllowed)return;
     var foreground=GetForegroundWindow();
     if(foreground==IntPtr.Zero)throw new InvalidOperationException("WINDOWS_GUI_FOREGROUND_UNAVAILABLE");
     var root=AutomationElement.FromHandle(foreground);
@@ -561,27 +564,38 @@ internal static class OWLHelper {
       var field=root.FindFirst(TreeScope.Descendants,new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.Edit));
       object val; if(field==null||!field.TryGetCurrentPattern(ValuePattern.Pattern,out val))
         throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_VALUE_UNAVAILABLE");
+      // Exercise the actual production guard, not raw UIA Invoke, on this
+      // unconsented background fixture. Only the deny branch is exercised;
+      // this does not grant foreground permission or claim positive input QA.
       var times=new List<double>();
-      int externalFocusChanges=0;
+      int rejected=0,externalFocusChanges=0;
       for(int i=0;i<100;i++){
         var sw=Stopwatch.StartNew();
-        ((InvokePattern)invoke).Invoke();Application.DoEvents();
-        if(clicks!=i+1)throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_INVOKE_FAILED");
-        if(GetForegroundWindow()==f.Handle)throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_INVOKE_ACTIVATED");
-        string expected="OWL_"+i+"_"+(char)0x4e2d+(char)0x6587+(char)0x00e9+(char)0x00fc;
-        ((ValuePattern)val).SetValue(expected);Application.DoEvents();
-        if(t.Text!=expected)throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_VALUE_FAILED");
-        if(GetForegroundWindow()==f.Handle)throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_VALUE_ACTIVATED");
+        foreach(var element in new[]{button,field}){
+          if(GetForegroundWindow()==f.Handle)
+            throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_FIXTURE_ACTIVATED");
+          try{
+            RequireSemanticTarget(element,false);
+            throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_GUARD_ALLOWED_BACKGROUND");
+          }catch(InvalidOperationException err){
+            if(err.Message!="WINDOWS_GUI_BACKGROUND_FOCUS_RISK_REQUIRES_FOREGROUND_PERMISSION")throw;
+            rejected++;
+          }
+        }
+        Application.DoEvents();
+        if(clicks!=0||t.Text!="")throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_UNEXPECTED_SIDE_EFFECT");
         IntPtr now=GetForegroundWindow();
-        // Never activate our fixture. A separate foreground application can
-        // change independently during interactive-host testing.
         if(now==f.Handle||(now!=IntPtr.Zero&&GetAncestor(now,2)==f.Handle))
           throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_FIXTURE_ACTIVATED");
         if(previous!=now){externalFocusChanges++;previous=now;}
         times.Add(sw.Elapsed.TotalMilliseconds);
       }
       times.Sort();
-      return new {ok=true,iterations=100,semanticInvoke=true,semanticSetValue=true,focusPreserved=externalFocusChanges==0,externalFocusChanges=externalFocusChanges,fixtureActivated=false,foregroundInputExercised=false,p50Ms=times[49],p95Ms=times[94]};
+      return new {ok=true,iterations=100,backgroundDenials=rejected,clickSideEffects=clicks,
+        textSideEffects=t.Text.Length,focusPreserved=externalFocusChanges==0,
+        externalFocusChanges=externalFocusChanges,fixtureActivated=false,
+        positiveInputExercised=false,foregroundInputExercised=false,
+        p50Ms=times[49],p95Ms=times[94]};
     }finally{f.Close();f.Dispose();}
   }
 }
