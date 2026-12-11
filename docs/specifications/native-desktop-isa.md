@@ -12,7 +12,10 @@ Inspect primitive_catalog.operationContracts and get_capabilities/provider.statu
 desktop.operations. Static implemented/platformSupported describes code, not actual
 machine consent or successful input. Conditional readiness is not a verification.
 On Windows helper component verification and local inspect/semantic/foreground
-permission remain separate. Unsupported window screenshot/OCR and clipboard
+permission remain separate. A UIA provider can activate a background window.
+Without foreground permission, semantic input is restricted to the foreground
+window tree; other targets fail closed. No guarantee is made that arbitrary UIA
+providers are nonactivating. Unsupported window screenshot/OCR and clipboard
 transactions are not advertised as available on Windows.
 
 Call app.lifecycle(windows) for a current visible-window reference, retaining its

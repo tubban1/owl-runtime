@@ -175,9 +175,24 @@ internal static class OWLHelper {
     }
     throw new InvalidOperationException("WINDOWS_GUI_ELEMENT_NOT_FOUND");
   }
-  private static string Invoke(AutomationElement e){
+  // UI Automation providers may activate windows while invoking a control.
+  // Semantic permission alone does not authorize changing the foreground app.
+  private static void RequireSemanticTarget(AutomationElement e){
     CheckSession(e);
     RequireDefaultDesktop();
+    if(ForegroundGranted)return;
+    var foreground=GetForegroundWindow();
+    if(foreground==IntPtr.Zero)throw new InvalidOperationException("WINDOWS_GUI_FOREGROUND_UNAVAILABLE");
+    var root=AutomationElement.FromHandle(foreground);
+    var current=e;
+    for(int i=0;i<64&&current!=null;i++){
+      if(Automation.Compare(current,root))return;
+      current=TreeWalker.RawViewWalker.GetParent(current);
+    }
+    throw new InvalidOperationException("WINDOWS_GUI_BACKGROUND_FOCUS_RISK_REQUIRES_FOREGROUND_PERMISSION");
+  }
+  private static string Invoke(AutomationElement e){
+    RequireSemanticTarget(e);
     if(e.Current.IsPassword)throw new InvalidOperationException("WINDOWS_GUI_SENSITIVE_CONTROL_BLOCKED");
     if(!e.Current.IsEnabled)throw new InvalidOperationException("WINDOWS_GUI_ELEMENT_DISABLED");
     object pattern;
@@ -457,6 +472,7 @@ internal static class OWLHelper {
       if(focused.TryGetCurrentPattern(ValuePattern.Pattern,out pattern)) {
         var p=(ValuePattern)pattern;
         if(!p.Current.IsReadOnly) {
+          RequireSemanticTarget(focused);
           try { p.SetValue(value); }
           catch {throw new InvalidOperationException("WINDOWS_GUI_ACTION_OUTCOME_UNCERTAIN");}
           return new {typedCharacters=value.Length,method="uia-value-set",clipboardRestored=true,
@@ -536,6 +552,7 @@ internal static class OWLHelper {
     IntPtr previous=GetForegroundWindow();
     f.CreateControl();b.CreateControl();t.CreateControl();ShowWindow(f.Handle,8);Application.DoEvents();
     try{
+      if(GetForegroundWindow()==f.Handle)throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_SETUP_ACTIVATED");
       var root=AutomationElement.FromHandle(f.Handle);
       var button=root.FindFirst(TreeScope.Descendants,new PropertyCondition(AutomationElement.NameProperty,"OWL probe button"));
       if(button==null)throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_BUTTON_MISSING");
@@ -550,9 +567,11 @@ internal static class OWLHelper {
         var sw=Stopwatch.StartNew();
         ((InvokePattern)invoke).Invoke();Application.DoEvents();
         if(clicks!=i+1)throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_INVOKE_FAILED");
+        if(GetForegroundWindow()==f.Handle)throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_INVOKE_ACTIVATED");
         string expected="OWL_"+i+"_"+(char)0x4e2d+(char)0x6587+(char)0x00e9+(char)0x00fc;
         ((ValuePattern)val).SetValue(expected);Application.DoEvents();
         if(t.Text!=expected)throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_VALUE_FAILED");
+        if(GetForegroundWindow()==f.Handle)throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_VALUE_ACTIVATED");
         IntPtr now=GetForegroundWindow();
         // Never activate our fixture. A separate foreground application can
         // change independently during interactive-host testing.
