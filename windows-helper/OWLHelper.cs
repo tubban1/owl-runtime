@@ -115,13 +115,17 @@ internal static class OWLHelper {
     if(string.IsNullOrWhiteSpace(appName))return Foreground();
     RequireDefaultDesktop();
     var all=AutomationElement.RootElement.FindAll(TreeScope.Children,Condition.TrueCondition);
+    var processes=new List<AutomationElement>();var titles=new List<AutomationElement>();
     foreach(AutomationElement e in all){
       try{
-        if(!e.Current.IsOffscreen && (String.Equals(e.Current.Name,appName,StringComparison.OrdinalIgnoreCase) ||
-          String.Equals(ProcessName(e),appName,StringComparison.OrdinalIgnoreCase))) {CheckSession(e);return e;}
-      }catch(InvalidOperationException){throw;}catch{}
+        if(e.Current.IsOffscreen)continue;
+        if(String.Equals(ProcessName(e),appName,StringComparison.OrdinalIgnoreCase))processes.Add(e);
+        if(String.Equals(e.Current.Name,appName,StringComparison.OrdinalIgnoreCase))titles.Add(e);
+      }catch{throw new InvalidOperationException("WINDOWS_GUI_WINDOW_QUERY_INCOMPLETE");}
     }
-    throw new InvalidOperationException("WINDOWS_GUI_APP_NOT_FOUND");
+    var matches=processes.Count>0?processes:titles;
+    if(matches.Count!=1)throw new InvalidOperationException(matches.Count==0?"WINDOWS_GUI_APP_NOT_FOUND":"WINDOWS_GUI_WINDOW_AMBIGUOUS");
+    CheckSession(matches[0]);return matches[0];
   }
   private static Dictionary<string,object> Bounds(AutomationElement e) {
     System.Windows.Rect r=e.Current.BoundingRectangle;
@@ -136,8 +140,9 @@ internal static class OWLHelper {
   private static object Metadata(AutomationElement e,int index){
     var b=Bounds(e);
     return new Dictionary<string,object>{{"index",index},{"role",TextBound(e.Current.ControlType.ProgrammaticName)},
-      {"name",TextBound(e.Current.Name)},{"description",TextBound(e.Current.HelpText)},
-      {"value",SafeValue(e)},{"x",b["x"]},{"y",b["y"]},{"width",b["width"]},{"height",b["height"]}};
+      {"name",TextBound(e.Current.Name)},{"description",e.Current.IsPassword?"":TextBound(e.Current.HelpText)},
+      {"enabled",e.Current.IsEnabled},{"offscreen",e.Current.IsOffscreen},{"sensitive",e.Current.IsPassword},
+      {"value",TextBound(SafeValue(e),4096)},{"x",b["x"]},{"y",b["y"]},{"width",b["width"]},{"height",b["height"]}};
   }
   private static string SafeValue(AutomationElement e) {
     try{
@@ -162,18 +167,26 @@ internal static class OWLHelper {
     }
   }
   private static AutomationElement Find(string query,string appName,int matchIndex){
-    if(string.IsNullOrWhiteSpace(query)||query.Length>200||matchIndex<0||matchIndex>99)
-      throw new InvalidOperationException("WINDOWS_GUI_INVALID_QUERY");
+    if(string.IsNullOrWhiteSpace(query)||query.Length>200||String.IsNullOrWhiteSpace(appName)||matchIndex!=0)
+      throw new InvalidOperationException("WINDOWS_GUI_EXPLICIT_UNIQUE_TARGET_REQUIRED");
     var root=WindowFor(appName);
-    int match=0;
-    foreach(var e in Walk(root,700)){
+    var pending=new Queue<AutomationElement>();pending.Enqueue(root);
+    var matches=new List<AutomationElement>();var walker=TreeWalker.ControlViewWalker;
+    int scanned=0;
+    while(pending.Count>0){
+      if(++scanned>700)throw new InvalidOperationException("WINDOWS_GUI_UI_QUERY_INCOMPLETE");
+      var current=pending.Dequeue();
       try{
-        string text=(e.Current.Name??"")+" "+e.Current.AutomationId;
-        if(text.IndexOf(query,StringComparison.OrdinalIgnoreCase)<0)continue;
-        if(match++==matchIndex){CheckSession(e);return e;}
-      }catch(InvalidOperationException){throw;}catch{}
+        if(String.Equals(current.Current.Name,query,StringComparison.OrdinalIgnoreCase)||
+           String.Equals(current.Current.AutomationId,query,StringComparison.OrdinalIgnoreCase))matches.Add(current);
+        for(var child=walker.GetFirstChild(current);child!=null;child=walker.GetNextSibling(child)){
+          if(pending.Count+scanned>=700)throw new InvalidOperationException("WINDOWS_GUI_UI_QUERY_INCOMPLETE");
+          pending.Enqueue(child);
+        }
+      }catch{throw new InvalidOperationException("WINDOWS_GUI_UI_QUERY_INCOMPLETE");}
     }
-    throw new InvalidOperationException("WINDOWS_GUI_ELEMENT_NOT_FOUND");
+    if(matches.Count!=1)throw new InvalidOperationException(matches.Count==0?"WINDOWS_GUI_ELEMENT_NOT_FOUND":"WINDOWS_GUI_ELEMENT_AMBIGUOUS");
+    CheckSession(matches[0]);return matches[0];
   }
   // UI Automation providers may activate windows while invoking a control.
   // Semantic permission alone does not authorize changing the foreground app.

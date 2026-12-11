@@ -47,14 +47,36 @@ Mac normalized Vision boxes; no new pixel mapping or multilingual accuracy claim
 Use existing UI query and semantic input first, then authorized vision/coordinate
 operations. Use fs.stat and authorized file reads to verify saved assets. Do
 not switch to shell or another MCP to defeat native access policy.
-File dialogs, durable element handles, clipboard CAS and generic save/read
-Skills remain separate follow-up work.
+Mac Runtime no longer falls back to AppleScript/JXA or direct screencapture
+when a native helper fails or is disabled. The installed helper remains the
+permission identity. Mac accessibility records now include hierarchy, state
+and action hints; Windows semantic action requires an explicit app and a
+unique exact control. Neither has durable semantic element handles yet.
+The read-only desktop.find_window and desktop.find_element Skills compose
+existing Primitives, reject ambiguity, and never focus or click.
+
+Mac clipboard snapshots store at most four owner-bound, single-use snapshots
+(4 MiB each) in volatile Runtime memory for ten minutes. Restore requires
+expected_change_count and byte-verifies enumerated formats after writing.
+NSPasteboard has no atomic CAS: concurrent OS writers may still race between
+the check and commit. This does not guarantee file-promise semantics.
+Default copy_selection reads AX selected text without changing the clipboard;
+if AX does not expose the selection, it does not silently press Cmd+C.
+Explicit restore=false permits a clipboard mutation with unverified source
+attribution. Default keyboard.type uses bounded targeted Unicode events,
+without a clipboard overwrite; positive application input verification is
+still required. Windows clipboard transactions and OCR remain unsupported.
+File dialogs, mixed-DPI image mapping, durable element handles, and generic
+save/import workflows remain follow-up work.
 
 ## Validation
 Run typecheck, verify:isa, verify:skill-abi, verify:observation-abi,
 verify:desktop-postconditions, verify:verifier-abi, verify:verification-coverage,
 scripts/verify-native-desktop-contract.ts. Use isolated test state.
 Mac: compile/typecheck ComputerMCPHelper.swift; helper protocol 2 / bundle 1.1.0.
+The --clipboard-selftest uses a uniquely named private pasteboard, checks
+100 stale-generation rejections and multi-format byte restores; never touches
+the system general pasteboard.
 Windows: scripts/windows/build-gui-helper.ps1 builds x64 executable and source/
 binary SHA256 receipt. --selftest creates only its own nonactivating form;
 100 pairs of semantic target guard checks must reject the background fixture

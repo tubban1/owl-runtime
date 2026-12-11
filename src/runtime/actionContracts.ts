@@ -267,9 +267,9 @@ export function getActionContract(action: string, args: unknown = {}): ActionCon
   if (action === "desktop.clipboard_restore") {
     return {
       riskLevel: "medium",
-      idempotent: true,
+      idempotent: false,
       sideEffects: ["clipboard_restore"],
-      retryPolicy: "automatic",
+      retryPolicy: "manual",
       requiresVerification: false,
       parallelSafe: false,
       resources: [resource("desktop.clipboard", "exclusive")],

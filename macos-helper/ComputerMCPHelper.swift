@@ -69,16 +69,11 @@ func helperStatus(prompt: Bool = false) -> [String: Any] {
 
 func runningApp(named name: String?) -> NSRunningApplication? {
     if let name = name, !name.isEmpty {
-        let lowered = name.lowercased()
-        if let exact = NSWorkspace.shared.runningApplications.first(where: {
-            ($0.localizedName ?? "").lowercased() == lowered ||
-            ($0.bundleIdentifier ?? "").lowercased() == lowered
-        }) {
-            return exact
+        let matches=NSWorkspace.shared.runningApplications.filter {
+            ($0.localizedName ?? "").caseInsensitiveCompare(name) == .orderedSame ||
+            ($0.bundleIdentifier ?? "").caseInsensitiveCompare(name) == .orderedSame
         }
-        return NSWorkspace.shared.runningApplications.first(where: {
-            ($0.localizedName ?? "").lowercased().contains(lowered)
-        })
+        return matches.count==1 ? matches[0] : nil
     }
     return NSWorkspace.shared.frontmostApplication
 }
@@ -130,56 +125,61 @@ func axSize(_ value: CFTypeRef?) -> CGSize? {
 }
 
 func focusedWindow(_ appElement: AXUIElement) -> AXUIElement? {
-    if let focused = copyAX(appElement, kAXFocusedWindowAttribute as String) {
-        return unsafeBitCast(focused, to: AXUIElement.self)
+    if let focused = copyAX(appElement,kAXFocusedWindowAttribute as String),CFGetTypeID(focused)==AXUIElementGetTypeID() {
+        return unsafeBitCast(focused,to:AXUIElement.self)
     }
-    if let windows = copyAX(appElement, kAXWindowsAttribute as String) as? [AXUIElement] {
-        return windows.first
+    if let windows=copyAX(appElement,kAXWindowsAttribute as String) as? [AXUIElement],windows.count==1 {
+        return windows[0]
     }
     return nil
 }
-
-func elementRecord(_ element: AXUIElement, index: Int) -> [String: Any] {
-    let position = axPoint(copyAX(element, kAXPositionAttribute as String))
-    let size = axSize(copyAX(element, kAXSizeAttribute as String))
+func elementRecord(_ element: AXUIElement, index: Int, parent:Int?, depth:Int) -> [String: Any] {
+    let position=axPoint(copyAX(element,kAXPositionAttribute as String))
+    let size=axSize(copyAX(element,kAXSizeAttribute as String))
+    let role=axString(copyAX(element,kAXRoleAttribute as String))
+    let subrole=axString(copyAX(element,kAXSubroleAttribute as String))
+    let sensitive=subrole==(kAXSecureTextFieldSubrole as String)
+    var rawActions:CFArray?
+    let actions=AXUIElementCopyActionNames(element,&rawActions) == .success ?
+        Array((rawActions as? [String] ?? []).prefix(32)) : []
+    var editable:DarwinBoolean=false
+    let writable=AXUIElementIsAttributeSettable(element,kAXValueAttribute as CFString,&editable) == .success && editable.boolValue
     return [
-        "index": index,
-        "role": axString(copyAX(element, kAXRoleAttribute as String)),
-        "name": axString(copyAX(element, kAXTitleAttribute as String)),
-        "description": axString(copyAX(element, kAXDescriptionAttribute as String)),
-        "value": axString(copyAX(element, kAXValueAttribute as String)),
-        "x": position?.x as Any,
-        "y": position?.y as Any,
-        "width": size?.width as Any,
-        "height": size?.height as Any
+        "index":index,"parentIndex":parent as Any,"depth":depth,
+        "role":role,"subrole":subrole,
+        "name":axString(copyAX(element,kAXTitleAttribute as String)),
+        "description":sensitive ? "" : axString(copyAX(element,kAXDescriptionAttribute as String)),
+        "value":sensitive ? "" : axString(copyAX(element,kAXValueAttribute as String)),
+        "sensitive":sensitive,"enabled":axString(copyAX(element,kAXEnabledAttribute as String)),
+        "selected":axString(copyAX(element,kAXSelectedAttribute as String)),
+        "actions":actions,"editable":writable && !sensitive,
+        "x":position?.x as Any,"y":position?.y as Any,"width":size?.width as Any,"height":size?.height as Any
     ]
 }
-
-func uiTree(appName: String?, maxElements: Int, maxDepth: Int) throws -> [[String: Any]] {
-    let (_, appElement) = try applicationElement(named: appName)
-    guard let root = focusedWindow(appElement) else {
-        throw HelperError(message: "No accessible window found.")
-    }
-
-    var results: [[String: Any]] = []
-    var queue: [(AXUIElement, Int)] = [(root, 0)]
-    var cursor = 0
-
-    while cursor < queue.count && results.count < maxElements {
-        let (element, depth) = queue[cursor]
-        cursor += 1
-
-        results.append(elementRecord(element, index: results.count + 1))
-        if depth >= maxDepth { continue }
-
-        if let children = copyAX(element, kAXChildrenAttribute as String) as? [AXUIElement] {
+func uiTree(appName: String?,maxElements:Int,maxDepth:Int) throws -> [String:Any] {
+    let (app,appElement)=try applicationElement(named:appName)
+    guard let root=focusedWindow(appElement) else {throw HelperError(message:"DESKTOP_TARGET_NOT_FOUND_OR_AMBIGUOUS")}
+    var records=[[String:Any]]()
+    var queue:[(AXUIElement,Int,Int?)]=[(root,0,nil)]
+    var cursor=0,truncated=false
+    while cursor<queue.count && records.count<maxElements {
+        let (element,depth,parent)=queue[cursor];cursor+=1
+        let index=records.count+1
+        records.append(elementRecord(element,index:index,parent:parent,depth:depth))
+        if let children=copyAX(element,kAXChildrenAttribute as String) as? [AXUIElement],!children.isEmpty {
+            if depth>=maxDepth {truncated=true;continue}
             for child in children {
-                if queue.count >= maxElements * 3 { break }
-                queue.append((child, depth + 1))
+                if queue.count>=maxElements*3 {truncated=true;break}
+                queue.append((child,depth+1,index))
             }
         }
     }
-    return results
+    guard let current=focusedWindow(appElement),CFEqual(root,current),
+          let actual=NSRunningApplication(processIdentifier:app.processIdentifier),
+          processStart(actual)==processStart(app) else {throw HelperError(message:"DESKTOP_UI_TARGET_CHANGED")}
+    return ["app":app.localizedName ?? "","bundleIdentifier":app.bundleIdentifier ?? "",
+        "pid":app.processIdentifier,"elements":records,"truncated":truncated || cursor<queue.count,
+        "elementReferenceScope":"observation-only; indices are not durable"]
 }
 
 // Semantic action is performed on the re-resolved accessibility element, never
@@ -809,6 +809,159 @@ func serve(socketPath: String) throws -> Never {
     }
 }
 
+// Pasteboard state is observed in one native request. The general pasteboard
+// has no OS-level compare-and-swap; recheck immediately before mutation and
+// report uncertain outcomes instead of silently overwriting newer content.
+let clipboardLimit = 4 * 1024 * 1024
+func clipboardSnapshot(_ pb: NSPasteboard) throws -> [String: Any] {
+    let count = pb.changeCount
+    var total = 0
+    var fields = 0
+    var types = Set<String>()
+    var rows = [[[String: Any]]]()
+    for item in pb.pasteboardItems ?? [] {
+        guard rows.count < 64 else { throw HelperError(message:"DESKTOP_CLIPBOARD_SNAPSHOT_LIMIT") }
+        var row = [[String: Any]]()
+        for type in item.types {
+            fields += 1
+            guard fields <= 256, type.rawValue.utf8.count <= 512,
+                  let data = item.data(forType:type) else {
+                throw HelperError(message:"DESKTOP_CLIPBOARD_SNAPSHOT_INCOMPLETE")
+            }
+            guard data.count <= clipboardLimit - total else { throw HelperError(message:"DESKTOP_CLIPBOARD_SNAPSHOT_LIMIT") }
+            total += data.count; types.insert(type.rawValue)
+            row.append(["type":type.rawValue,"data":data.base64EncodedString(),"bytes":data.count])
+        }
+        guard !row.isEmpty else { throw HelperError(message:"DESKTOP_CLIPBOARD_SNAPSHOT_INCOMPLETE") }
+        rows.append(row)
+    }
+    let text = pb.string(forType:.string) ?? ""
+    guard text.utf8.count <= clipboardLimit else { throw HelperError(message:"DESKTOP_CLIPBOARD_SNAPSHOT_LIMIT") }
+    guard pb.changeCount == count else { throw HelperError(message:"DESKTOP_CLIPBOARD_CHANGED") }
+    return ["changeCount":count,"items":rows,"types":types.sorted(),"totalBytes":total,"text":text]
+}
+func replaceClipboard(_ pb:NSPasteboard, _ args:[String:Any]) throws -> [String:Any] {
+    guard let expected=getInt(args,"expected_change_count"), expected>=0,
+          let rows=args["items"] as? [[[String:Any]]], rows.count<=64 else {
+        throw HelperError(message:"DESKTOP_CLIPBOARD_INVALID_RESTORE")
+    }
+    var items=[NSPasteboardItem](); var total=0; var fields=0
+    for row in rows {
+        let item=NSPasteboardItem(); var seen=Set<String>()
+        guard !row.isEmpty else { throw HelperError(message:"DESKTOP_CLIPBOARD_INVALID_RESTORE") }
+        for f in row {
+            fields += 1
+            guard fields<=256, let type=getString(f,"type"), !type.isEmpty, type.utf8.count<=512, seen.insert(type).inserted,
+                  let encoded=getString(f,"data"), encoded.utf8.count<=clipboardLimit*2,
+                  let data=Data(base64Encoded:encoded), data.count<=clipboardLimit-total,
+                  getInt(f,"bytes")==data.count, item.setData(data,forType:NSPasteboard.PasteboardType(type)) else {
+                throw HelperError(message:"DESKTOP_CLIPBOARD_INVALID_RESTORE")
+            }
+            total += data.count
+        }
+        items.append(item)
+    }
+    guard pb.changeCount==expected else { throw HelperError(message:"DESKTOP_CLIPBOARD_CHANGED") }
+    pb.clearContents()
+    if !items.isEmpty && !pb.writeObjects(items) { throw HelperError(message:"DESKTOP_CLIPBOARD_OUTCOME_UNCERTAIN") }
+    let written=pb.changeCount
+    let check=try clipboardSnapshot(pb)
+    guard getInt(check,"changeCount")==written,
+          let actual=check["items"] as? [[[String:Any]]],
+          actual.count==rows.count,
+          zip(actual,rows).allSatisfy({ a,b in
+            let map: ([ [String:Any] ]) -> [String:String] = { row in
+              Dictionary(uniqueKeysWithValues:row.compactMap{ f in
+                guard let type=getString(f,"type"),let data=getString(f,"data") else{return nil}
+                return (type,data)
+              })
+            }
+            return map(a)==map(b)
+          }) else { throw HelperError(message:"DESKTOP_CLIPBOARD_OUTCOME_UNCERTAIN") }
+    return ["changeCount":written,"itemCount":items.count,"verified":true,"atomicCAS":false]
+}
+// Default text insertion does not use the global pasteboard at all.
+// Scope each dispatch to the same foreground process and focused AX object.
+func typeUnicode(_ text:String) throws -> [String:Any] {
+    guard accessibilityTrusted(prompt:false),
+          text.utf16.count<=2048,
+          let app=NSWorkspace.shared.frontmostApplication else {
+        throw HelperError(message:"DESKTOP_UNICODE_INPUT_UNAVAILABLE")
+    }
+    let root=AXUIElementCreateApplication(app.processIdentifier)
+    guard let raw=copyAX(root,kAXFocusedUIElementAttribute as String),CFGetTypeID(raw)==AXUIElementGetTypeID() else {
+        throw HelperError(message:"DESKTOP_TARGET_NOT_FOUND")
+    }
+    let element=unsafeBitCast(raw,to:AXUIElement.self)
+    var pid:pid_t=0
+    guard AXUIElementGetPid(element,&pid) == .success,pid==app.processIdentifier,
+          axString(copyAX(element,kAXSubroleAttribute as String)) != (kAXSecureTextFieldSubrole as String),
+          axString(copyAX(element,kAXEnabledAttribute as String))=="true" else {
+        throw HelperError(message:"DESKTOP_SENSITIVE_OR_DISABLED_CONTROL")
+    }
+    let deadline=ProcessInfo.processInfo.systemUptime+2
+    var chunks=[[UniChar]](); var chunk=[UniChar]()
+    for scalar in text.unicodeScalars {
+        let units=Array(String(scalar).utf16)
+        if chunk.count+units.count>16 { chunks.append(chunk);chunk=[] }
+        chunk.append(contentsOf:units)
+    }
+    if !chunk.isEmpty { chunks.append(chunk) }
+    var dispatched=0
+    for units in chunks {
+        let modifiers=CGEventSource.flagsState(.combinedSessionState).intersection([.maskCommand,.maskAlternate,.maskControl,.maskShift])
+        guard modifiers.isEmpty,ProcessInfo.processInfo.systemUptime<deadline,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier==pid,
+              let current=copyAX(root,kAXFocusedUIElementAttribute as String),CFEqual(raw,current),
+              let down=CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:true),
+              let up=CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:false) else {
+            throw HelperError(message:dispatched>0 ? "DESKTOP_TEXT_OUTCOME_UNCERTAIN":"DESKTOP_TEXT_TARGET_CHANGED")
+        }
+        units.withUnsafeBufferPointer { ptr in
+            down.keyboardSetUnicodeString(stringLength:ptr.count,unicodeString:ptr.baseAddress)
+            up.keyboardSetUnicodeString(stringLength:ptr.count,unicodeString:ptr.baseAddress)
+        }
+        down.flags=[];up.flags=[]
+        down.postToPid(pid);up.postToPid(pid)
+        dispatched += units.count
+        usleep(2000)
+    }
+    return ["dispatched":true,"typedCharacters":text.utf16.count,"method":"targeted-unicode-events",
+            "clipboardPreserved":true,"clipboardRestored":false,"businessOutcomeVerified":false]
+}
+
+func clipboardSelftest() throws -> [String:Any] {
+    let pb=NSPasteboard(name:NSPasteboard.Name("owl.clipboard.selftest."+UUID().uuidString))
+    defer { pb.releaseGlobally() }
+    let text="OWL 中文 français Deutsch"
+    let fixture=NSPasteboardItem()
+    guard fixture.setString(text,forType:.string),
+          fixture.setData(Data([1,2,3,4]),forType:NSPasteboard.PasteboardType("org.owl.fixture.binary")) else {
+        throw HelperError(message:"DESKTOP_CLIPBOARD_SELFTEST_FAILED")
+    }
+    pb.clearContents(); guard pb.writeObjects([fixture]) else { throw HelperError(message:"DESKTOP_CLIPBOARD_SELFTEST_FAILED") }
+    let saved=try clipboardSnapshot(pb)
+    var denied=0
+    for i in 0..<100 {
+        pb.clearContents(); guard pb.setString("new-"+String(i),forType:.string) else { throw HelperError(message:"DESKTOP_CLIPBOARD_SELFTEST_FAILED") }
+        let before=pb.changeCount
+        do {
+            _=try replaceClipboard(pb,["expected_change_count":before-1,"items":saved["items"]!])
+            throw HelperError(message:"DESKTOP_CLIPBOARD_SELFTEST_FAILED")
+        } catch let err as HelperError {
+            guard err.message=="DESKTOP_CLIPBOARD_CHANGED" else { throw err }
+            denied += 1
+        }
+        guard pb.string(forType:.string)=="new-"+String(i),pb.changeCount==before else { throw HelperError(message:"DESKTOP_CLIPBOARD_SELFTEST_FAILED") }
+        _=try replaceClipboard(pb,["expected_change_count":before,"items":saved["items"]!])
+        guard pb.string(forType:.string)==text,
+              pb.data(forType:NSPasteboard.PasteboardType("org.owl.fixture.binary"))==Data([1,2,3,4]) else {
+            throw HelperError(message:"DESKTOP_CLIPBOARD_SELFTEST_FAILED")
+        }
+    }
+    return ["ok":true,"iterations":100,"staleRestoresRejected":denied,"multiformatRestored":true,"generalClipboardTouched":false]
+}
+
 func handle(_ request: [String: Any]) throws -> Any {
     guard let action = request["action"] as? String else {
         throw HelperError(message: "Missing action.")
@@ -825,31 +978,22 @@ func handle(_ request: [String: Any]) throws -> Any {
         return helperStatus()
 
     case "frontmost_app":
-        guard accessibilityTrusted(prompt: false) else {
-            throw HelperError(message: "Accessibility permission is required to resolve the focused application.")
-        }
-        let systemWide = AXUIElementCreateSystemWide()
-        guard let focusedValue = copyAX(systemWide, kAXFocusedApplicationAttribute as String) else {
-            throw HelperError(message: "Focused application is unavailable.")
-        }
-        let focusedElement = unsafeBitCast(focusedValue, to: AXUIElement.self)
-        var focusedPid: pid_t = 0
-        guard AXUIElementGetPid(focusedElement, &focusedPid) == .success else {
-            throw HelperError(message: "Focused application PID is unavailable.")
-        }
-        let focusedApp = NSRunningApplication(processIdentifier: focusedPid)
-        return [
-            "app": focusedApp?.localizedName ?? "",
-            "bundleIdentifier": focusedApp?.bundleIdentifier ?? "",
-            "pid": focusedPid
-        ]
+        guard let app=NSWorkspace.shared.frontmostApplication else {throw HelperError(message:"DESKTOP_FOREGROUND_UNAVAILABLE")}
+        return ["app":app.localizedName ?? "","bundleIdentifier":app.bundleIdentifier ?? "",
+                "pid":app.processIdentifier,"process_start":processStart(app) ?? ""]
 
     case "open_app":
-        guard let name = getString(args, "app_name") else {
-            throw HelperError(message: "Missing app_name.")
-        }
+        guard let name=getString(args,"app_name"),!name.isEmpty else {throw HelperError(message:"DESKTOP_INVALID_APP_NAME")}
         try launchApp(name)
-        return ["app": name, "activated": true]
+        for _ in 0..<20 {
+            if let app=NSWorkspace.shared.frontmostApplication,
+               app.localizedName?.caseInsensitiveCompare(name) == .orderedSame ||
+               app.bundleIdentifier?.caseInsensitiveCompare(name) == .orderedSame {
+                return ["app":app.localizedName ?? name,"pid":app.processIdentifier,"activated":true,"dispatched":true]
+            }
+            usleep(50_000)
+        }
+        return ["app":name,"activated":false,"dispatched":true,"outcome":"activation-unverified"]
 
     case "window_refs":
         return try nativeWindowReferences(getString(args,"app_name"))
@@ -878,42 +1022,72 @@ func handle(_ request: [String: Any]) throws -> Any {
         ]
 
     case "ui_tree":
-        let name = getString(args, "app_name")
-        let maxElements = max(1, min(getInt(args, "max_elements") ?? 300, 1000))
-        let maxDepth = max(1, min(getInt(args, "max_depth") ?? 12, 30))
-        let records = try uiTree(appName: name, maxElements: maxElements, maxDepth: maxDepth)
-        return [
-            "app": runningApp(named: name)?.localizedName ?? name ?? "",
-            "elements": records,
-            "truncated": records.count >= maxElements
-        ]
-
+        let name=getString(args,"app_name")
+        return try uiTree(appName:name,maxElements:max(1,min(getInt(args,"max_elements") ?? 300,1000)),
+            maxDepth:max(1,min(getInt(args,"max_depth") ?? 12,30)))
     case "ui_find":
-        guard let query = getString(args, "query"), !query.isEmpty else {
-            throw HelperError(message: "Missing query.")
+        guard let query=getString(args,"query"),!query.isEmpty else {throw HelperError(message:"DESKTOP_INVALID_QUERY")}
+        var tree=try uiTree(appName:getString(args,"app_name"),maxElements:max(1,min(getInt(args,"max_elements") ?? 500,1000)),maxDepth:16)
+        let records=tree.removeValue(forKey:"elements") as? [[String:Any]] ?? []
+        let matches=records.filter{record in
+            ["role","name","description","value"].contains{key in
+                (record[key] as? String ?? "").localizedCaseInsensitiveContains(query)
+            }
         }
-        let name = getString(args, "app_name")
-        let maxResults = max(1, min(getInt(args, "max_results") ?? 20, 100))
-        let maxElements = max(1, min(getInt(args, "max_elements") ?? 500, 1000))
-        let records = try uiTree(appName: name, maxElements: maxElements, maxDepth: 16)
-        let q = query.lowercased()
-        let matches = records.filter { record in
-            let haystack = [
-                record["role"] as? String ?? "",
-                record["name"] as? String ?? "",
-                record["description"] as? String ?? "",
-                record["value"] as? String ?? ""
-            ].joined(separator: "\n").lowercased()
-            return haystack.contains(q)
-        }
-        return [
-            "app": runningApp(named: name)?.localizedName ?? name ?? "",
-            "query": query,
-            "matches": Array(matches.prefix(maxResults)),
-            "scanned": records.count,
-            "truncated": records.count >= maxElements
-        ]
+        let maxResults=max(1,min(getInt(args,"max_results") ?? 20,100))
+        tree["query"]=query;tree["matches"]=Array(matches.prefix(maxResults));tree["scanned"]=records.count
+        tree["truncated"]=(tree["truncated"] as? Bool ?? true)||matches.count>maxResults
+        return tree
 
+    case "type_text":
+        guard let text=getString(args,"text") else { throw HelperError(message:"DESKTOP_INVALID_TEXT") }
+        return try typeUnicode(text)
+    case "clipboard_info":
+        let pb=NSPasteboard.general
+        let count=pb.changeCount
+        let items=pb.pasteboardItems ?? []
+        let types=Set(items.flatMap{$0.types.map{$0.rawValue}}).sorted()
+        guard count==pb.changeCount else { throw HelperError(message:"DESKTOP_CLIPBOARD_CHANGED") }
+        return ["changeCount":count,"types":types,"itemCount":items.count,"sizeMeasured":false]
+    case "clipboard_read":
+        let pb=NSPasteboard.general
+        let count=pb.changeCount
+        let text=pb.string(forType:.string) ?? ""
+        guard text.utf8.count<=clipboardLimit else { throw HelperError(message:"DESKTOP_CLIPBOARD_SNAPSHOT_LIMIT") }
+        guard count==pb.changeCount else { throw HelperError(message:"DESKTOP_CLIPBOARD_CHANGED") }
+        return ["changeCount":count,"text":text]
+    case "selected_text":
+        guard accessibilityTrusted(prompt:false),
+              let foreground=NSWorkspace.shared.frontmostApplication,
+              let raw=copyAX(AXUIElementCreateApplication(foreground.processIdentifier),kAXFocusedUIElementAttribute as String),
+              CFGetTypeID(raw)==AXUIElementGetTypeID() else {
+            throw HelperError(message:"DESKTOP_SELECTED_TEXT_UNAVAILABLE")
+        }
+        let element=unsafeBitCast(raw,to:AXUIElement.self)
+        let subrole=axString(copyAX(element,kAXSubroleAttribute as String))
+        guard subrole != (kAXSecureTextFieldSubrole as String) else {
+            throw HelperError(message:"DESKTOP_SENSITIVE_CONTROL_BLOCKED")
+        }
+        let text=axString(copyAX(element,kAXSelectedTextAttribute as String))
+        var pid:pid_t=0
+        guard AXUIElementGetPid(element,&pid) == .success,
+              pid==foreground.processIdentifier,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier==pid,
+              let current=copyAX(AXUIElementCreateApplication(pid),kAXFocusedUIElementAttribute as String),CFEqual(raw,current),
+              text.utf8.count<=clipboardLimit else {
+            throw HelperError(message:"DESKTOP_SELECTED_TEXT_UNAVAILABLE")
+        }
+        return ["text":text,"copied":!text.isEmpty,"clipboardChanged":false,"clipboardPreserved":true,"method":"accessibility-selected-text"]
+    case "clipboard_snapshot":
+        return try clipboardSnapshot(NSPasteboard.general)
+    case "clipboard_restore":
+        return try replaceClipboard(NSPasteboard.general,args)
+    case "clipboard_write":
+        guard let text=getString(args,"text"),text.utf8.count<=clipboardLimit else { throw HelperError(message:"DESKTOP_CLIPBOARD_INVALID_TEXT") }
+        let pb=NSPasteboard.general
+        let data=Data(text.utf8)
+        return try replaceClipboard(pb,["expected_change_count":getInt(args,"expected_change_count") ?? pb.changeCount,
+            "items":[[["type":NSPasteboard.PasteboardType.string.rawValue,"data":data.base64EncodedString(),"bytes":data.count]]]])
     case "click_element":
         return try pressAccessibleElement(args)
 
@@ -984,6 +1158,10 @@ if args.contains("--request-permissions") {
     exit(0)
 }
 
+if args.contains("--clipboard-selftest") {
+    do { writeJSON(try clipboardSelftest()); exit(0) }
+    catch { fail(String(describing:error)) }
+}
 if args.contains("--status") {
     writeJSON(helperStatus())
     exit(0)
