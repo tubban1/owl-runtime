@@ -688,6 +688,7 @@ export async function observeRoutedActionOutcome(
   if (
     [
       "desktop.click",
+      "desktop.pointer_gesture",
       "desktop.type",
       "desktop.key",
       "desktop.click_element",
@@ -712,6 +713,7 @@ export async function observeRoutedActionOutcome(
     [
       "desktop.frontmost_app",
       "desktop.window_bounds",
+      "desktop.windows",
       "desktop.ui_tree",
       "desktop.ui_find",
       "desktop.clipboard_read",
@@ -1124,6 +1126,7 @@ export function defaultVerificationForAction(
   if (
     [
       "desktop.click",
+      "desktop.pointer_gesture",
       "desktop.type",
       "desktop.key",
       "desktop.click_element",

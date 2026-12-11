@@ -3,6 +3,8 @@ import {
   validateRoutedAction,
 } from "../router/actionRouter.js";
 
+import { desktopContractsFor } from "../providers/desktopOperationCapabilities.js";
+
 type JsonObject = Record<string, unknown>;
 
 export const PRIMITIVE_ABI_VERSION = 1;
@@ -110,7 +112,7 @@ const definitions: PrimitiveDefinition[] = [
   {
     id: "ui.query",
     domain: "perception",
-    description: "Inspect macOS accessibility, app focus, or window geometry.",
+    description: "Inspect native accessibility, app focus, or window geometry.",
     ops: ["tree", "find", "frontmost", "bounds"],
     opMetadata: {
       frontmost: {
@@ -154,6 +156,12 @@ const definitions: PrimitiveDefinition[] = [
         args,
       };
     },
+  },
+  {
+    id:"pointer.gesture",domain:"input",
+    description:"Move, scroll, drag or hold/release the pointer in a freshly observed native window.",
+    ops:["move","scroll","drag","hold"],
+    route:(op,args)=>({action:"desktop.pointer_gesture",args:{...args,kind:requireOp(op,["move","scroll","drag","hold"],"pointer.gesture")}}),
   },
   {
     id: "keyboard.type",
@@ -219,7 +227,7 @@ const definitions: PrimitiveDefinition[] = [
     id: "app.lifecycle",
     domain: "app",
     description: "Activate an app, inspect the active app/window, or manage the native macOS helper permissions.",
-    ops: ["launch", "frontmost", "bounds", "helper_status", "request_permissions"],
+    ops: ["launch", "frontmost", "bounds", "windows", "helper_status", "request_permissions"],
     opMetadata: {
       helper_status: {
         deprecated: true,
@@ -235,13 +243,14 @@ const definitions: PrimitiveDefinition[] = [
     route: (op, args) => {
       const normalized = requireOp(
         op,
-        ["launch", "frontmost", "bounds", "helper_status", "request_permissions"],
+        ["launch", "frontmost", "bounds", "windows", "helper_status", "request_permissions"],
         "app.lifecycle",
       );
       const action = {
         launch: "desktop.open_app",
         frontmost: "desktop.frontmost_app",
         bounds: "desktop.window_bounds",
+        windows: "desktop.windows",
         helper_status: "desktop.helper_status",
         request_permissions: "desktop.helper_request_permissions",
       }[normalized]!;
@@ -560,9 +569,11 @@ function primitiveMetadata(definition: PrimitiveDefinition) {
 export function getPrimitiveCatalog() {
   const canonical = definitions.map((definition) => {
     const { route: _route, ...catalogDefinition } = definition;
+    const operationContracts=desktopContractsFor(definition.id);
     return {
       ...primitiveMetadata(definition),
       ...catalogDefinition,
+      ...(operationContracts.length?{operationContracts}:{}),
       canonical: true,
     };
   });
