@@ -545,6 +545,7 @@ internal static class OWLHelper {
       object val; if(field==null||!field.TryGetCurrentPattern(ValuePattern.Pattern,out val))
         throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_VALUE_UNAVAILABLE");
       var times=new List<double>();
+      int externalFocusChanges=0;
       for(int i=0;i<100;i++){
         var sw=Stopwatch.StartNew();
         ((InvokePattern)invoke).Invoke();Application.DoEvents();
@@ -552,11 +553,16 @@ internal static class OWLHelper {
         string expected="OWL_"+i+"_"+(char)0x4e2d+(char)0x6587+(char)0x00e9+(char)0x00fc;
         ((ValuePattern)val).SetValue(expected);Application.DoEvents();
         if(t.Text!=expected)throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_VALUE_FAILED");
-        if(previous!=GetForegroundWindow())throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_FOCUS_CHANGED");
+        IntPtr now=GetForegroundWindow();
+        // Never activate our fixture. A separate foreground application can
+        // change independently during interactive-host testing.
+        if(now==f.Handle||(now!=IntPtr.Zero&&GetAncestor(now,2)==f.Handle))
+          throw new InvalidOperationException("WINDOWS_GUI_SELFTEST_FIXTURE_ACTIVATED");
+        if(previous!=now){externalFocusChanges++;previous=now;}
         times.Add(sw.Elapsed.TotalMilliseconds);
       }
       times.Sort();
-      return new {ok=true,iterations=100,semanticInvoke=true,semanticSetValue=true,focusPreserved=true,foregroundInputExercised=false,p50Ms=times[49],p95Ms=times[94]};
+      return new {ok=true,iterations=100,semanticInvoke=true,semanticSetValue=true,focusPreserved=externalFocusChanges==0,externalFocusChanges=externalFocusChanges,fixtureActivated=false,foregroundInputExercised=false,p50Ms=times[49],p95Ms=times[94]};
     }finally{f.Close();f.Dispose();}
   }
 }
