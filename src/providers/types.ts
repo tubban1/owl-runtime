@@ -22,6 +22,7 @@ export interface ProviderStatus {
   capabilities: ProviderCapability[];
   executionTargets?: Array<"host" | "sandbox" | "remote">;
   details?: Record<string, unknown>;
+  operations?: import("./desktopOperationCapabilities.js").DesktopOperationStatus[];
 }
 
 export interface ComputerProvider {

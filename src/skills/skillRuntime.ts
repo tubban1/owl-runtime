@@ -182,6 +182,14 @@ type SkillRuntimeMetadata = {
 };
 
 const SKILL_RUNTIME_METADATA: Record<string, SkillRuntimeMetadata> = {
+  "desktop.find_window": {
+    skillVersion:"0.1.0",requiredPrimitiveAbi:1,requiredPrimitives:["app.lifecycle"],
+    executionMode:"inline",memoryPolicy:{working:"runtime",staging:"available_when_durable",episodic:"task_events_when_durable",semanticPromotion:"manual"},
+  },
+  "desktop.find_element": {
+    skillVersion:"0.1.0",requiredPrimitiveAbi:1,requiredPrimitives:["ui.query"],
+    executionMode:"inline",memoryPolicy:{working:"runtime",staging:"available_when_durable",episodic:"task_events_when_durable",semanticPromotion:"manual"},
+  },
   "runtime.compile_task": {
     skillVersion: "0.1.0",
     requiredPrimitiveAbi: 1,
@@ -1238,6 +1246,48 @@ const MEDIA_CONTRACT: SkillContract = {
 };
 
 const skills: SkillDefinition[] = [
+  {
+    id:"desktop.find_window",domain:"desktop",
+    description:"Find an explicitly named native application window without changing focus; return a fresh owner-scoped window reference only for a unique match.",
+    keywords:["desktop","window","app","native","Finder","Explorer","窗口","桌面","应用"],
+    contract:{riskLevel:"low",idempotent:true,sideEffects:[],requiresVerification:false,retryPolicy:"automatic",resources:[]},
+    inputs:{app_name:"Exact application process name or bundle ID.",window_title:"Optional exact window title."},
+    dryRunPlan:args=>({steps:[{primitive:"app.lifecycle",op:"windows",args:{app_name:args.app_name}}],selection:"Require unique exact match; no focus changes."}),
+    run:async args=>{
+      const appName=requiredText(args,"app_name");
+      const title=typeof args.window_title==="string"?args.window_title:null;
+      const observed=await callPrimitive("app.lifecycle","windows",{app_name:appName}) as any;
+      if(!Array.isArray(observed?.windows))throw Error("DESKTOP_WINDOW_REFERENCE_RESPONSE_INVALID");
+      const matches=observed.windows.filter((w:any)=>
+        (String(w.app??"").toLowerCase()===appName.toLowerCase()||
+         String(w.bundleIdentifier??"").toLowerCase()===appName.toLowerCase())&&
+        (title===null||w.title===title));
+      if(observed.truncated)return {status:"observation-incomplete",matches:matches.length,target:null};
+      if(matches.length!==1)return {status:matches.length?"ambiguous":"not-found",matches:matches.length,target:null};
+      return {status:"unique-observed-window",window:matches[0],coordinateUnit:observed.coordinateUnit,focusChanged:false,
+        actionAuthorization:"not-asserted",next:"Re-observe immediately before any consequential input."};
+    },
+  },
+  {
+    id:"desktop.find_element",domain:"desktop",
+    description:"Search native accessibility controls in an explicitly named application. Report exact unique candidate or ambiguity; do not click.",
+    keywords:["desktop","accessibility","control","element","button","menu","控件","查找","菜单"],
+    contract:{riskLevel:"low",idempotent:true,sideEffects:[],requiresVerification:false,retryPolicy:"automatic",resources:[]},
+    inputs:{app_name:"Exact application process name or bundle ID.",query:"Nonempty control name to look for."},
+    dryRunPlan:args=>({steps:[{primitive:"ui.query",op:"find",args:{app_name:args.app_name,query:args.query,max_results:100,max_elements:1000}}],selection:"Exact unique candidate; no action."}),
+    run:async args=>{
+      const appName=requiredText(args,"app_name"),query=requiredText(args,"query");
+      const observed=await callPrimitive("ui.query","find",{app_name:appName,query,max_results:100,max_elements:1000}) as any;
+      if(!Array.isArray(observed?.matches))throw Error("DESKTOP_UI_QUERY_RESPONSE_INVALID");
+      if(String(observed.app??"").toLowerCase()!==appName.toLowerCase()&&String(observed.bundleIdentifier??"").toLowerCase()!==appName.toLowerCase())
+        return {status:"application-identity-unverified",target:null};
+      const exact=observed.matches.filter((e:any)=>[e.name,e.description].some(v=>typeof v==="string"&&v.toLowerCase()===query.toLowerCase()));
+      if(observed.truncated||observed.matches.length>=100)return {status:"observation-incomplete",matches:exact.length,target:null};
+      if(exact.length!==1)return {status:exact.length?"ambiguous":"not-found",matches:exact.length,target:null};
+      return {status:"unique-candidate",candidate:exact[0],target:null,stableElementReference:false,
+        next:"Re-query and use authorized semantic action; do not treat flat-tree index as a stable control handle."};
+    },
+  },
   {
     id: "runtime.compile_task",
     domain: "runtime",
@@ -2570,7 +2620,7 @@ const skills: SkillDefinition[] = [
             scanned: 0,
             screenshot: null,
             note:
-              "Text came directly from the current WeChat selection through the clipboard fast path; the user's previous clipboard was restored with full-fidelity pasteboard data.",
+              "Text came from the current accessible selection without changing the clipboard.",
           };
         }
 
@@ -2637,7 +2687,7 @@ const skills: SkillDefinition[] = [
     id: "wechat.copy_selected",
     domain: "communication",
     description:
-      "Copy the currently selected WeChat text through the clipboard and restore the user's previous clipboard with full-fidelity pasteboard data.",
+      "Read the currently accessible WeChat selection without modifying the user's clipboard.",
     keywords: ["wechat", "微信", "复制", "clipboard", "selected message"],
     contract: {
       riskLevel: "medium",
@@ -2705,7 +2755,7 @@ const skills: SkillDefinition[] = [
     id: "wechat.copy_at",
     domain: "communication",
     description:
-      "Click a visible WeChat text message multiple times (triple-click by default), copy its exact text through the clipboard, and restore the user's previous clipboard.",
+      "Select a visible WeChat text message and read accessible selected text without modifying the clipboard.",
     keywords: ["wechat", "微信", "复制", "clipboard", "visible message", "坐标"],
     contract: WECHAT_COPY_AT_CONTRACT,
     inputs: {
@@ -3780,6 +3830,6 @@ export async function getCapabilityManifest(goal = "") {
     primitives: getPrimitiveCatalog(),
     providers: await getProviderStatuses(),
     guidance:
-      "Prefer a matching L2 Skill for known workflows. Use the L1 Primitive ISA for novel composition. Treat sys.exec as a privileged escape hatch, and use routed L0.5 Actions only for debugging or compatibility.",
+      "Prefer a matching L2 Skill for known workflows. Use the L1 Primitive ISA for novel composition. For native desktop tasks, inspect providers.desktop.operations (the desktop entry in providers) before selecting an op. Catalog presence is not live support or consent. Observe the exact application and target, prefer semantic actions, use vision and coordinates only with authorization and fresh observations, and verify outcomes before any retry. Do not switch to another MCP or shell to bypass a native Provider permission or unsupported operation. Treat sys.exec as a privileged escape hatch, and use routed L0.5 Actions only for debugging or compatibility.",
   };
 }

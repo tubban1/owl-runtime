@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
+import {inspectCapturePng} from "../../providers/desktopCaptureArtifact.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -55,7 +56,7 @@ import {
 } from "../../tools/transactionOps.js";
 import { appendAudit, getAuditLogPath, readAuditLog, sanitizeAuditArgs } from "../../audit.js";
 import { envFlag } from "../../security/capabilities.js";
-import { configuredRoots, runtimeOwnedRoots } from "../../security/pathGuard.js";
+import { configuredRoots, runtimeOwnedRoots, assertAllowedExistingPath } from "../../security/pathGuard.js";
 import { getProviderStatuses } from "../../providers/registry.js";
 import { browserProvider } from "../../providers/browserProvider.js";
 import { desktopProvider } from "../../providers/desktopProvider.js";
@@ -267,6 +268,34 @@ async function okImageFile(
     if (preview.previewPath) {
       await nodeFs.rm(preview.previewPath, { force: true }).catch(() => undefined);
     }
+  }
+}
+
+// The standalone Runtime MCP adapter must also bind image delivery to
+// independent artifact verification. The Desktop adapter adds large previews.
+async function okVerifiedCapture(envelope:any){
+  try{
+    const a=envelope?.result?.artifact;
+    if(envelope?.verification?.status!=="verified"||envelope?.observation?.state!=="ready"||
+      envelope?.result?.captureVerified!==true||typeof a?.path!=="string"||a.path!==envelope.result.path)
+      throw Error("IMAGE_CAPTURE_UNVERIFIED");
+    if(!Number.isSafeInteger(a.bytes)||a.bytes<=0||a.bytes>4*1024*1024)throw Error("IMAGE_TOO_LARGE");
+    const canonical=await assertAllowedExistingPath(a.path);
+    if(canonical!==a.path)throw Error("IMAGE_CAPTURE_PATH_CHANGED");
+    const fd=await nodeFs.open(canonical,"r");
+    try{
+      const before=await fd.stat();
+      if(!before.isFile()||before.size!==a.bytes)throw Error("IMAGE_CAPTURE_CHANGED");
+      const data=await fd.readFile();
+      const image=inspectCapturePng(data);
+      if(image.sha256!==a.sha256||image.pixelWidth!==a.pixelWidth||image.pixelHeight!==a.pixelHeight)throw Error("IMAGE_CAPTURE_DIGEST_MISMATCH");
+      recordAudit("success");
+      return {content:[{type:"text" as const,text:JSON.stringify({...envelope,imageDelivery:{status:"delivered",...image,scaled:false}})},
+        {type:"image" as const,data:data.toString("base64"),mimeType:"image/png"}]};
+    }finally{await fd.close();}
+  }catch(error){
+    const code=error instanceof Error&&/^[A-Z_]+$/.test(error.message)?error.message:"IMAGE_DELIVERY_FAILED";
+    return ok({...envelope,imageDelivery:{status:"failed",code,recovery:"Do not repeat a completed capture. Desktop MCP supports bounded previews; standalone Runtime MCP requires a small verified image."}});
   }
 }
 
@@ -1800,8 +1829,7 @@ function createServer() {
     async ({ path }) => {
       try {
         const executed = await executeRoutedAction("desktop.screenshot", { path });
-        const result = executed.result as { path: string };
-        return await okImageFile(result.path, result);
+        return await okVerifiedCapture(executed);
       } catch (error) {
         return fail(error);
       }
@@ -2282,7 +2310,12 @@ function createServer() {
             ...resolvePrimitive(primitive, op, args ?? {}),
           });
         }
-        return ok(await executePrimitive(primitive, op, args ?? {}));
+        const capture=primitive==="vision.capture"&&["screen","region","window"].includes(op.trim().toLowerCase());
+        const input={...(args??{})};
+        const returnImage=capture&&input.return_image!==false;
+        if(capture){if(input.return_image!==undefined&&typeof input.return_image!=="boolean")throw Error("IMAGE_PROJECTION_INVALID");delete input.return_image;}
+        const executed=await executePrimitive(primitive,op,input);
+        return returnImage?await okVerifiedCapture(executed):ok(executed);
       } catch (error) {
         return fail(error);
       }

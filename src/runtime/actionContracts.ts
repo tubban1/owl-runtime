@@ -219,9 +219,14 @@ export function getActionContract(action: string, args: unknown = {}): ActionCon
     };
   }
 
+  if (["desktop.screenshot","desktop.screenshot_region","desktop.screenshot_window","desktop.ocr_window"].includes(action)) {
+    return {...SAFE_READ,idempotent:false,retryPolicy:"manual",requiresVerification:true,
+      sideEffects:["capture_artifact_write"],resources:[resource("desktop.focus","shared"),...pathResource(args,"path","exclusive")]};
+  }
   if ([
     "desktop.frontmost_app",
     "desktop.window_bounds",
+    "desktop.windows",
     "desktop.ui_tree",
     "desktop.ui_find",
     "desktop.screenshot",
@@ -257,8 +262,9 @@ export function getActionContract(action: string, args: unknown = {}): ActionCon
   if (action === "desktop.open_app") {
     return {
       ...STATE_CHANGE,
-      idempotent: true,
-      retryPolicy: "automatic",
+      idempotent: false,
+      retryPolicy: "manual",
+      requiresVerification:true,
       sideEffects: ["window_focus"],
       resources: [resource("desktop.focus", "exclusive")],
     };
@@ -266,9 +272,9 @@ export function getActionContract(action: string, args: unknown = {}): ActionCon
   if (action === "desktop.clipboard_restore") {
     return {
       riskLevel: "medium",
-      idempotent: true,
+      idempotent: false,
       sideEffects: ["clipboard_restore"],
-      retryPolicy: "automatic",
+      retryPolicy: "manual",
       requiresVerification: false,
       parallelSafe: false,
       resources: [resource("desktop.clipboard", "exclusive")],
@@ -279,20 +285,21 @@ export function getActionContract(action: string, args: unknown = {}): ActionCon
       riskLevel: "medium",
       idempotent: false,
       sideEffects: ["clipboard_capture", "keyboard_input"],
-      retryPolicy: "automatic",
+      retryPolicy: "manual",
       requiresVerification: false,
       parallelSafe: false,
       resources: [
+        resource("desktop.focus", "exclusive"),
         resource("desktop.input", "exclusive"),
         resource("desktop.clipboard", "exclusive"),
       ],
     };
   }
-  if (["desktop.click", "desktop.type", "desktop.key", "desktop.click_element", "desktop.clipboard_write"].includes(action)) {
+  if (["desktop.click", "desktop.pointer_gesture", "desktop.type", "desktop.key", "desktop.click_element", "desktop.clipboard_write"].includes(action)) {
     return {
       riskLevel: "high",
       idempotent: false,
-      sideEffects: [action === "desktop.click_element" || action === "desktop.click" ? "pointer_input" : "keyboard_or_clipboard_input"],
+      sideEffects: [action === "desktop.click_element" || action === "desktop.click" || action === "desktop.pointer_gesture" ? "pointer_input" : "keyboard_or_clipboard_input"],
       retryPolicy: "manual",
       requiresVerification: true,
       parallelSafe: false,
@@ -301,10 +308,11 @@ export function getActionContract(action: string, args: unknown = {}): ActionCon
           ? [resource("desktop.clipboard", "exclusive")]
           : action === "desktop.type"
             ? [
+                resource("desktop.focus", "exclusive"),
                 resource("desktop.input", "exclusive"),
                 resource("desktop.clipboard", "exclusive"),
               ]
-            : [resource("desktop.input", "exclusive")],
+            : [resource("desktop.focus", "exclusive"),resource("desktop.input", "exclusive")],
     };
   }
 

@@ -30,7 +30,7 @@ if($LASTEXITCODE -ne 0){throw ('WINDOWS_GUI_COMPILE_FAILED '+($stderrOutput|Out-
 if(-not(Test-Path $Output)){throw 'WINDOWS_GUI_EXE_MISSING'}
 $hash=(Get-FileHash -Algorithm SHA256 -LiteralPath $Output).Hash.ToLowerInvariant()
 $receipt=[ordered]@{component='owl-windows-gui-helper';kind='unsigned-dev';
-  architecture='win32-x64';sha256=$hash;sourceSha256=(Get-FileHash -Algorithm SHA256 $Source).Hash.ToLowerInvariant()}
+  architecture='win32-x64';nativeDesktopProtocol=2;sha256=$hash;sourceSha256=(Get-FileHash -Algorithm SHA256 $Source).Hash.ToLowerInvariant()}
 [IO.File]::WriteAllText((Join-Path $dir 'component.json'),($receipt|ConvertTo-Json),[Text.UTF8Encoding]::new($false))
 Write-Output ('WINDOWS_GUI_COMPILED '+$Output)
 Write-Output ('SHA256 '+$hash)

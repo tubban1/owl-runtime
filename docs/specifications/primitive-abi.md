@@ -23,3 +23,5 @@ npm run verify:isa
 The verifier checks catalog invariants and the L2 Skill → L1 Primitive dependency boundary.
 
 Historical design review: [../archive/l1-primitive-isa-review.md](../archive/l1-primitive-isa-review.md).
+
+Native desktop extension: [protocol-2 window references and gestures](native-desktop-isa.md).

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { zodToJsonSchema } from "zod-to-json-schema";
 import {
   normalizeProcessOutputTailChars,
   processOutputTailCharsInput,
@@ -46,6 +47,7 @@ import {
 } from "../tools/transactionOps.js";
 import { browserProvider } from "../providers/browserProvider.js";
 import { desktopProvider } from "../providers/desktopProvider.js";
+import {desktopCoordinateClickSchema,desktopGestureSchema} from "../providers/desktopGestureContract.js";
 import { getProviderStatuses } from "../providers/registry.js";
 import { mockPublishEffect, inspectMockPublish } from "../providers/publishMockProvider.js";
 import {officialUploadPilot,inspectOfficialPilot} from "../providers/publishOfficialProvider.js";
@@ -616,9 +618,19 @@ const actions = {
   "desktop.click": {
     provider: "desktop",
     description: "Click a local screen coordinate; Windows prefers UI Automation and requires explicit consent for physical pointer fallback.",
-    schema: z.object({ x: z.number().min(0), y: z.number().min(0) }),
+    schema: desktopCoordinateClickSchema,
     destructive: true,
-    run: ({ x, y }: any) => desktopProvider.click(x, y),
+    run: ({ x, y, ...options }: any) => desktopProvider.click(x, y, options),
+  },
+  "desktop.pointer_gesture": {
+    provider:"desktop",description:"Bounded target-validated pointer movement, scroll, drag or press-and-release.",
+    schema:desktopGestureSchema,destructive:true,
+    run: args=>desktopProvider.pointerGesture(args),
+  },
+  "desktop.windows": {
+    provider:"desktop",description:"Enumerate native window references for exact application targets.",
+    schema:z.object({app_name:z.string().min(1).optional()}).strict(),
+    run:({app_name}:any)=>desktopProvider.windows(app_name),
   },
   "desktop.type": {
     provider: "desktop",
@@ -644,7 +656,7 @@ const actions = {
   "desktop.screenshot": {
     provider: "desktop",
     description: "Save a local desktop screenshot when supported by the device.",
-    schema: z.object({ path: z.string() }),
+    schema: z.object({ path: z.string().min(1).regex(/\.png$/i) }).strict(),
     run: ({ path }: any) => desktopProvider.screenshot(path),
   },
   "desktop.screenshot_window": {
@@ -652,7 +664,7 @@ const actions = {
     description:
       "Capture a specific application's main macOS window without bringing it to the foreground. Requires OWL LAB Helper.",
     schema: z.object({
-      path: z.string(),
+      path: z.string().min(1).regex(/\.png$/i),
       app_name: z.string().min(1).optional(),
     }),
     run: ({ path, app_name }: any) =>
@@ -663,7 +675,7 @@ const actions = {
     description:
       "Capture and OCR a specific application's main macOS window without bringing it to the foreground. Requires OWL LAB Helper.",
     schema: z.object({
-      path: z.string(),
+      path: z.string().min(1).regex(/\.png$/i),
       app_name: z.string().min(1).optional(),
       languages: z.array(z.string().min(2)).max(8).optional(),
     }),
@@ -705,7 +717,7 @@ const actions = {
   },
   "desktop.click_element": {
     provider: "desktop",
-    description: "Find an accessible UI element by semantic text and click its center.",
+    description: "Resolve an explicit application and unique exact accessible control; invoke its native semantic action.",
     schema: z.object({
       query: z.string().min(1),
       app_name: z.string().min(1).optional(),
@@ -719,11 +731,11 @@ const actions = {
     provider: "desktop",
     description: "Capture a rectangular local desktop screen region.",
     schema: z.object({
-      path: z.string(),
-      x: z.number().min(0),
-      y: z.number().min(0),
-      width: z.number().positive(),
-      height: z.number().positive(),
+      path: z.string().min(1).regex(/\.png$/i),
+      x: z.number().finite().min(-1000000).max(1000000),
+      y: z.number().finite().min(-1000000).max(1000000),
+      width: z.number().positive().max(100000),
+      height: z.number().positive().max(100000),
     }),
     run: ({ path, x, y, width, height }: any) =>
       desktopProvider.screenshotRegion(path, x, y, width, height),
@@ -737,9 +749,9 @@ const actions = {
   "desktop.clipboard_write": {
     provider: "desktop",
     description: "Write text to the macOS clipboard.",
-    schema: z.object({ text: z.string() }),
+    schema: z.object({ text: z.string(),expected_change_count:z.number().int().nonnegative().optional() }).strict(),
     destructive: true,
-    run: ({ text }: any) => desktopProvider.clipboardWrite(text),
+    run: ({ text,expected_change_count }: any) => desktopProvider.clipboardWrite(text,expected_change_count),
   },
   "desktop.clipboard_info": {
     provider: "desktop",
@@ -749,16 +761,16 @@ const actions = {
   },
   "desktop.clipboard_snapshot": {
     provider: "desktop",
-    description: "Capture the current text clipboard into a short-lived in-memory snapshot token for later restore.",
+    description: "Capture bounded native clipboard formats into a short-lived owner-scoped in-memory token.",
     schema: noArgs,
     run: () => desktopProvider.clipboardSnapshot(),
   },
   "desktop.clipboard_restore": {
     provider: "desktop",
-    description: "Restore a previously snapshotted plain-text clipboard.",
-    schema: z.object({ token: z.string().min(1) }),
+    description: "Restore a single-use owned clipboard snapshot only if its expected current generation matches.",
+    schema: z.object({ token: z.string().min(1),expected_change_count:z.number().int().nonnegative() }).strict(),
     destructive: true,
-    run: ({ token }: any) => desktopProvider.clipboardRestore(token),
+    run: ({ token,expected_change_count }: any) => desktopProvider.clipboardRestore(token,expected_change_count),
   },
   "desktop.clipboard_wait_change": {
     provider: "desktop",
@@ -777,7 +789,7 @@ const actions = {
   },
   "desktop.clipboard_copy_selection": {
     provider: "desktop",
-    description: "Press Cmd+C, capture copied text, and restore the previous plain-text clipboard when safe.",
+    description: "Read accessible selected text without modifying the clipboard; explicit restore=false permits clipboard copy with unverified attribution.",
     schema: z.object({
       timeout_ms: z.number().int().min(100).max(30000).optional(),
       restore: z.boolean().optional(),
@@ -858,6 +870,14 @@ export function getRouterCatalog() {
   });
 }
 
+// Same schema as execution, not a second handwritten schema registry.
+export function routedActionInputSchema(action:string,op?:string){
+  const schema=definitionFor(action).schema;
+  const selected=action==="desktop.pointer_gesture"&&op?desktopGestureSchema.options.find(x=>x.shape.kind.value===op):undefined;
+  const json=zodToJsonSchema(selected?(selected as z.AnyZodObject).omit({kind:true}):schema,{$refStrategy:"none"});
+  // Gesture kind is derived by the L1 route, not supplied by the caller.
+  return json;
+}
 export function validateRoutedAction(action: string, args: unknown) {
   const definition = definitionFor(action);
   const parsed = definition.schema.parse(args ?? {});
@@ -983,7 +1003,9 @@ export async function executeRoutedAction(
     approval,
     observation,
     verification,
-    result: executed.result,
+    result: action==="desktop.open_app"?{...(executed.result as object),activated:verification?.status==="verified"}:
+      ["desktop.screenshot","desktop.screenshot_region","desktop.screenshot_window","desktop.ocr_window"].includes(action)
+        ?{...(executed.result as object),captureVerified:verification?.status==="verified"}:executed.result,
   };
   } finally {
     if (lifecycleMutation) runtimeLifecycle.endMutation(lifecycleMutation.id);

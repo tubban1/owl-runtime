@@ -9,11 +9,11 @@ import { envFlag } from "../security/capabilities.js";
 // non-retrying helper calls. There is no second MCP server, freeform command,
 // local network listener or background consent bypass.
 const readActions = new Set([
-  "status", "frontmost_app", "window_bounds", "ui_tree",
+  "status", "frontmost_app", "window_bounds", "ui_tree", "window_refs",
   "screenshot", "screenshot_region",
 ]);
 const inputActions = new Set([
-  "click", "click_element", "type", "key", "open_app",
+  "click", "click_element", "type", "key", "open_app", "pointer_gesture",
   "clipboard_read", "clipboard_info", "clipboard_write",
 ]);
 const MAX_REQUEST_BYTES = 64 * 1024;
@@ -36,6 +36,7 @@ export function windowsGuiModeStatus() {
   let helperInstalled = false;
   let componentVerified = false;
   let reason: string | null = null;
+  let nativeDesktopProtocol:number|null=null;
   try {
     if (!fs.existsSync(executable) || fs.lstatSync(executable).isSymbolicLink() ||
         !fs.statSync(executable).isFile()) {
@@ -50,6 +51,7 @@ export function windowsGuiModeStatus() {
         manifest?.architecture === "win32-x64" &&
         manifest?.sha256 === sha;
       if (!componentVerified) reason = "WINDOWS_GUI_HELPER_INTEGRITY_FAILED";
+      if(componentVerified&&manifest.nativeDesktopProtocol===2)nativeDesktopProtocol=2;
     }
   } catch {
     reason = "WINDOWS_GUI_HELPER_INTEGRITY_FAILED";
@@ -59,8 +61,12 @@ export function windowsGuiModeStatus() {
     helperMode: "windows-native-ui-automation",
     helperInstalled,
     componentVerified,
+    nativeDesktopProtocol,
     available: process.platform === "win32" && componentVerified,
     enabled: enabled && componentVerified,
+    configuredRead: enabled,
+    configuredSemanticInput: semanticInput,
+    configuredForegroundInput: foregroundInput,
     semanticInput: semanticInput && componentVerified,
     foregroundInput: foregroundInput && componentVerified,
     readOnly: !semanticInput,
@@ -78,13 +84,15 @@ export async function windowsGuiAction(
     throw Error("WINDOWS_GUI_ACTION_UNSUPPORTED");
   if (inputActions.has(action) && !envFlag("OWL_WIN_GUI_INPUT"))
     throw Error("WINDOWS_GUI_INPUT_NOT_AUTHORIZED");
-  if (["key", "open_app"].includes(action) && !envFlag("OWL_WIN_GUI_FOREGROUND_INPUT"))
+  if (["key", "open_app", "pointer_gesture"].includes(action) && !envFlag("OWL_WIN_GUI_FOREGROUND_INPUT"))
     throw Error("WINDOWS_GUI_FOREGROUND_TAKEOVER_REQUIRED");
   const capability = windowsGuiModeStatus();
   if (!capability.componentVerified) throw Error(capability.reason ??
     "WINDOWS_GUI_HELPER_INTEGRITY_FAILED");
 
-  const json = JSON.stringify({ action, ...args });
+  if(["window_refs","pointer_gesture"].includes(action)&&capability.nativeDesktopProtocol!==2)
+    throw Error("WINDOWS_GUI_NATIVE_HELPER_VERSION_MISMATCH");
+  const json = JSON.stringify({ ...args, action });
   if (Buffer.byteLength(json) > MAX_REQUEST_BYTES) throw Error("WINDOWS_GUI_REQUEST_TOO_LARGE");
   return await new Promise((resolve, reject) => {
     let settled = false;
@@ -136,7 +144,7 @@ export async function windowsGuiAction(
           const code = typeof response?.code === "string" &&
             /^WINDOWS_[A-Z0-9_]{1,90}$/.test(response.code)
             ? response.code : "WINDOWS_GUI_HELPER_FAILED";
-          finish(Error(code));
+          finish(Object.assign(Error(code),{code}));
         }
       } catch {
         finish(Error("WINDOWS_GUI_HELPER_INVALID_RESPONSE"));

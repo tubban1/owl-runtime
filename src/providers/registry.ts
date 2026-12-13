@@ -3,6 +3,7 @@ import { configuredRoots, runtimeOwnedRoots } from "../security/pathGuard.js";
 import type { ComputerProvider, ProviderStatus } from "./types.js";
 import { browserProvider } from "./browserProvider.js";
 import { desktopProvider } from "./desktopProvider.js";
+import {projectDesktopOperations} from "./desktopOperationCapabilities.js";
 import { publishMockCapability } from "./publishMockProvider.js";
 import {officialPilotCapability} from "./publishOfficialProvider.js";
 
@@ -92,5 +93,6 @@ const providers: ComputerProvider[] = [
 ];
 
 export async function getProviderStatuses(): Promise<ProviderStatus[]> {
-  return await Promise.all(providers.map((provider) => provider.status()));
+  const statuses=await Promise.all(providers.map((provider) => provider.status()));
+  return statuses.map(status=>status.id==="desktop"?{...status,operations:projectDesktopOperations(status)}:status);
 }

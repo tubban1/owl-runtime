@@ -1,7 +1,11 @@
 import {
   executeRoutedAction,
   validateRoutedAction,
+  routedActionInputSchema,
 } from "../router/actionRouter.js";
+
+import {getActionContract,summarizeActionContract} from "../runtime/actionContracts.js";
+import { desktopContractsFor } from "../providers/desktopOperationCapabilities.js";
 
 type JsonObject = Record<string, unknown>;
 
@@ -110,7 +114,7 @@ const definitions: PrimitiveDefinition[] = [
   {
     id: "ui.query",
     domain: "perception",
-    description: "Inspect macOS accessibility, app focus, or window geometry.",
+    description: "Inspect native accessibility, app focus, or window geometry.",
     ops: ["tree", "find", "frontmost", "bounds"],
     opMetadata: {
       frontmost: {
@@ -154,6 +158,12 @@ const definitions: PrimitiveDefinition[] = [
         args,
       };
     },
+  },
+  {
+    id:"pointer.gesture",domain:"input",
+    description:"Move, scroll, drag or hold/release the pointer in a freshly observed native window.",
+    ops:["move","scroll","drag","hold"],
+    route:(op,args)=>({action:"desktop.pointer_gesture",args:{...args,kind:requireOp(op,["move","scroll","drag","hold"],"pointer.gesture")}}),
   },
   {
     id: "keyboard.type",
@@ -219,7 +229,7 @@ const definitions: PrimitiveDefinition[] = [
     id: "app.lifecycle",
     domain: "app",
     description: "Activate an app, inspect the active app/window, or manage the native macOS helper permissions.",
-    ops: ["launch", "frontmost", "bounds", "helper_status", "request_permissions"],
+    ops: ["launch", "frontmost", "bounds", "windows", "helper_status", "request_permissions"],
     opMetadata: {
       helper_status: {
         deprecated: true,
@@ -235,13 +245,14 @@ const definitions: PrimitiveDefinition[] = [
     route: (op, args) => {
       const normalized = requireOp(
         op,
-        ["launch", "frontmost", "bounds", "helper_status", "request_permissions"],
+        ["launch", "frontmost", "bounds", "windows", "helper_status", "request_permissions"],
         "app.lifecycle",
       );
       const action = {
         launch: "desktop.open_app",
         frontmost: "desktop.frontmost_app",
         bounds: "desktop.window_bounds",
+        windows: "desktop.windows",
         helper_status: "desktop.helper_status",
         request_permissions: "desktop.helper_request_permissions",
       }[normalized]!;
@@ -560,9 +571,18 @@ function primitiveMetadata(definition: PrimitiveDefinition) {
 export function getPrimitiveCatalog() {
   const canonical = definitions.map((definition) => {
     const { route: _route, ...catalogDefinition } = definition;
+    const operationContracts=desktopContractsFor(definition.id).map(c=>{
+      const routed=definition.route(c.op,{});
+      const inputSchema=routedActionInputSchema(routed.action,c.op);
+      const capture=["desktop.screenshot","desktop.screenshot_region","desktop.screenshot_window","desktop.ocr_window"].includes(routed.action);
+      return {...c,inputSchema,executionContract:summarizeActionContract(getActionContract(routed.action)),
+        ...(capture?{resultDescription:"Verified PNG artifact: path, captureId, pixelWidth, pixelHeight, bytes, SHA-256, mimeType; OCR also returns observations and text.",errors:["DESKTOP_CAPTURE_OUTPUT_EXISTS","DESKTOP_CAPTURE_ARTIFACT_MISSING","DESKTOP_CAPTURE_INVALID_PNG","DESKTOP_CAPTURE_ARTIFACT_CHANGED"],recovery:"Use a new authorized .png path. Do not replay automatically; inspect the artifact and verification receipt. MCP image projection is separate."}:{}),
+      };
+    });
     return {
       ...primitiveMetadata(definition),
       ...catalogDefinition,
+      ...(operationContracts.length?{operationContracts}:{}),
       canonical: true,
     };
   });

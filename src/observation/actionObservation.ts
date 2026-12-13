@@ -1,6 +1,8 @@
 import fs from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { browserProvider } from "../providers/browserProvider.js";
+import {assertAllowedExistingPath} from "../security/pathGuard.js";
+import { inspectCaptureFile } from "../providers/desktopCaptureArtifact.js";
 import { desktopProvider } from "../providers/desktopProvider.js";
 import { getFileInfo } from "../tools/fileOps.js";
 import { gitDiff, gitLog, gitStatus } from "../tools/gitOps.js";
@@ -688,6 +690,7 @@ export async function observeRoutedActionOutcome(
   if (
     [
       "desktop.click",
+      "desktop.pointer_gesture",
       "desktop.type",
       "desktop.key",
       "desktop.click_element",
@@ -698,20 +701,23 @@ export async function observeRoutedActionOutcome(
   }
 
   if (action === "desktop.open_app") {
-    const frontmost = await desktopProvider.frontmostApp();
-    return createObservation({
-      channel: "ui",
-      provider: "desktop",
-      subject: stringField(frontmost, "app"),
-      state: "ready",
-      data: frontmost,
-      evidence: [{ kind: "system" }],
-    });
+    try{
+      const frontmost=await desktopProvider.frontmostApp();
+      const name=stringField(args,"app_name")?.toLowerCase();
+      const matches=Boolean(name&&[stringField(frontmost,"app"),stringField(frontmost,"bundleIdentifier")].some(v=>v?.toLowerCase()===name));
+      const verified=matches&&booleanField(frontmost,"foregroundWindowVerified")===true;
+      return createObservation({channel:"ui",provider:"desktop",subject:stringField(frontmost,"app"),
+        state:verified?"ready":"unknown",data:{...asObject(frontmost),activationVerified:verified},evidence:[{kind:"system"}]});
+    }catch{
+      return createObservation({channel:"ui",provider:"desktop",state:"unknown",data:{activationVerified:false},evidence:[]});
+    }
   }
+
   if (
     [
       "desktop.frontmost_app",
       "desktop.window_bounds",
+      "desktop.windows",
       "desktop.ui_tree",
       "desktop.ui_find",
       "desktop.clipboard_read",
@@ -742,13 +748,21 @@ export async function observeRoutedActionOutcome(
       "desktop.ocr_window",
     ].includes(action)
   ) {
+    const value=asObject(result),artifact=asObject(value?.artifact);
+    const file=stringField(result,"path");
+    let confirmed=false;
+    try {
+      if(file&&artifact&&value?.captureVerified===true&&artifact.path===file&&artifact.fresh===true){
+        if(await assertAllowedExistingPath(file)!==file)throw Error("DESKTOP_CAPTURE_TARGET_CHANGED");
+        const actual=await inspectCaptureFile(file);
+        confirmed=actual.sha256===artifact.sha256&&actual.bytes===artifact.bytes&&actual.pixelWidth===artifact.pixelWidth&&actual.pixelHeight===artifact.pixelHeight;
+      }
+    }catch{}
     return createObservation({
-      channel: "ui",
-      provider: "desktop",
-      subject: stringField(args, "app_name"),
-      state: "ready",
-      data: result,
-      evidence: evidenceForResult(result, "screenshot"),
+      channel:"ui",provider:"desktop",subject:stringField(args,"app_name"),
+      state:confirmed?"ready":"failed",
+      data:{...value,artifactVerified:confirmed},
+      evidence:confirmed?[{kind:"screenshot",ref:file,mimeType:"image/png",metadata:artifact!}]:[],
     });
   }
 
@@ -761,6 +775,15 @@ export function defaultVerificationForAction(
   result: unknown,
   observation: Observation | null,
 ): VerificationReceipt | null {
+  if(action==="desktop.open_app"){
+    const spec:VerificationSpec={id:"default:desktop.open_app",expectations:[{path:"data.activationVerified",operator:"equals",expected:true}]};
+    if(observation?.state!=="ready")return uncertainVerificationReceipt(spec,"Target application and foreground window not independently confirmed.",observation);
+    return verifyObservation(observation,spec);
+  }
+  if(["desktop.screenshot","desktop.screenshot_region","desktop.screenshot_window","desktop.ocr_window"].includes(action)){
+    const spec:VerificationSpec={id:"default:desktop.capture_artifact",expectations:[{path:"data.artifactVerified",operator:"equals",expected:true}]};
+    return observation?verifyObservation(observation,spec):uncertainVerificationReceipt(spec,"Capture artifact could not be independently inspected.",observation);
+  }
   if (action === "publish.mock_effect") {
     if (!observation) return uncertainVerificationReceipt({
       id: "default:publish.mock_effect",
@@ -1124,6 +1147,7 @@ export function defaultVerificationForAction(
   if (
     [
       "desktop.click",
+      "desktop.pointer_gesture",
       "desktop.type",
       "desktop.key",
       "desktop.click_element",
