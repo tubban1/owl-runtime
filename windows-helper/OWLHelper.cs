@@ -440,7 +440,7 @@ internal static class OWLHelper {
     if(action=="window_refs")return WindowRefs(Str(req,"appName"));
     if(action=="pointer_gesture")return PointerGesture(req);
     if(action=="frontmost_app"){
-      var e=Foreground();return new {app=ProcessName(e),windowTitle=TextBound(e.Current.Name),bundleIdentifier=""};
+      var e=Foreground();var h=new IntPtr(e.Current.NativeWindowHandle);return new {app=ProcessName(e),windowTitle=TextBound(e.Current.Name),bundleIdentifier="",foregroundWindowVerified=h!=IntPtr.Zero&&h==GetForegroundWindow(),foregroundWindowId=h.ToInt64().ToString(CultureInfo.InvariantCulture)};
     }
     if(action=="window_bounds"){
       var e=WindowFor(Str(req,"appName"));var b=Bounds(e);b["app"]=ProcessName(e);return b;
@@ -523,7 +523,7 @@ internal static class OWLHelper {
       if(h==IntPtr.Zero)throw new InvalidOperationException("WINDOWS_GUI_WINDOW_HANDLE_MISSING");
       ShowWindow(h,9);
       if(!SetForegroundWindow(h))throw new InvalidOperationException("WINDOWS_GUI_FOREGROUND_ACTIVATION_DENIED");
-      return new {app=ProcessName(e),activated=true,method="foreground-existing-window"};
+      return new {app=ProcessName(e),activated=GetForegroundWindow()==h,dispatched=true,method="foreground-existing-window"};
     }
     if(action=="screenshot"||action=="screenshot_region"){
       RequireDefaultDesktop();

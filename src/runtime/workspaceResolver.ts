@@ -207,6 +207,10 @@ export async function resolveActionWorkspaces(
     }
   }
 
+  if (["desktop.screenshot","desktop.screenshot_region","desktop.screenshot_window","desktop.ocr_window"].includes(action)) {
+    add(stringValue(args,"path"),"write","path");
+  }
+
   if (action.startsWith("git.")) {
     const mode: WorkspaceAccessMode = ["git.status", "git.diff", "git.log"].includes(
       action,

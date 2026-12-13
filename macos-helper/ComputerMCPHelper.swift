@@ -499,7 +499,8 @@ func sendKey(_ key: String, modifiers: [String]) throws {
 func runScreenshot(path: String, region: CGRect?) throws {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    var args = ["-x"]
+    guard screenCaptureAllowed(request:false) else {throw HelperError(message:"DESKTOP_SCREEN_PERMISSION_REQUIRED")}
+    var args = ["-x","-t","png"]
     if let region {
         args.append("-R\(Int(region.origin.x)),\(Int(region.origin.y)),\(Int(region.size.width)),\(Int(region.size.height))")
     }
@@ -514,8 +515,46 @@ func runScreenshot(path: String, region: CGRect?) throws {
         let message = String(data: data, encoding: .utf8) ?? "screencapture failed"
         throw HelperError(message: message.trimmingCharacters(in: .whitespacesAndNewlines))
     }
+    guard let size=(try FileManager.default.attributesOfItem(atPath:path)[.size]) as? NSNumber,size.int64Value>0 else {
+        throw HelperError(message:"DESKTOP_CAPTURE_ARTIFACT_MISSING")
+    }
 }
 
+// Resolve the raw foreground process to an enclosing running main app by
+// canonical bundle containment, not helper-name heuristics. A separate window
+// observation must also establish that an associated window is frontmost.
+func mainApplication(_ app:NSRunningApplication) -> NSRunningApplication {
+    guard let child=app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path else {return app}
+    let ancestors=NSWorkspace.shared.runningApplications.filter{candidate in
+        guard candidate.processIdentifier != app.processIdentifier,
+              candidate.activationPolicy == .regular,
+              let root=candidate.bundleURL?.resolvingSymlinksInPath().standardizedFileURL.path else {return false}
+        return child.hasPrefix(root+"/")
+    }.sorted{($0.bundleURL?.path.count ?? 0)>($1.bundleURL?.path.count ?? 0)}
+    return ancestors.first ?? app
+}
+func frontmostIdentity() throws -> [String:Any] {
+    guard let raw=NSWorkspace.shared.frontmostApplication else {throw HelperError(message:"DESKTOP_FOREGROUND_UNAVAILABLE")}
+    let app=mainApplication(raw)
+    var result:[String:Any]=["app":app.localizedName ?? "","bundleIdentifier":app.bundleIdentifier ?? "",
+        "pid":app.processIdentifier,"process_start":processStart(app) ?? "",
+        "rawForegroundApp":raw.localizedName ?? "","rawForegroundPid":raw.processIdentifier,
+        "rawForegroundBundleIdentifier":raw.bundleIdentifier ?? "",
+        "association":app.processIdentifier==raw.processIdentifier ? "same-process":"nested-app-bundle",
+        "foregroundWindowVerified":false]
+    guard screenCaptureAllowed(request:false),
+          let rows=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]],
+          let first=rows.first(where:{row in
+              (row[kCGWindowLayer as String] as? NSNumber)?.intValue==0 &&
+              ((row[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1)>0 &&
+              (windowRect(row)?.width ?? 0)>1 && (windowRect(row)?.height ?? 0)>1
+          }),let pid=windowPID(first),let owner=NSRunningApplication(processIdentifier:pid),
+          mainApplication(owner).processIdentifier==app.processIdentifier else{return result}
+    result["foregroundWindowVerified"]=true
+    result["foregroundWindowId"]=String(windowNumber(first) ?? 0)
+    result["foregroundWindowPid"]=pid
+    return result
+}
 func primaryWindowInfo(appName: String?) throws -> (CGWindowID, CGRect, String) {
     guard let app = runningApp(named: appName) else {
         throw HelperError(message: "Application not found.")
@@ -547,19 +586,18 @@ func primaryWindowInfo(appName: String?) throws -> (CGWindowID, CGRect, String) 
         return (CGWindowID(number.uint32Value), bounds, name)
     }
 
-    guard let best = candidates.max(by: {
-        ($0.1.width * $0.1.height) < ($1.1.width * $1.1.height)
-    }) else {
-        throw HelperError(message: "No capturable application window found.")
+    guard candidates.count==1,let only=candidates.first else {
+        throw HelperError(message:candidates.isEmpty ? "DESKTOP_CAPTURE_WINDOW_NOT_FOUND":"DESKTOP_CAPTURE_WINDOW_AMBIGUOUS")
     }
-    return best
+    return only
 }
 
 func runWindowScreenshot(path: String, appName: String?) throws -> [String: Any] {
+    guard screenCaptureAllowed(request:false) else {throw HelperError(message:"DESKTOP_SCREEN_PERMISSION_REQUIRED")}
     let (windowID, bounds, windowName) = try primaryWindowInfo(appName: appName)
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    process.arguments = ["-x", "-l", String(windowID), path]
+    process.arguments = ["-x", "-t", "png", "-l", String(windowID), path]
     let pipe = Pipe()
     process.standardError = pipe
     try process.run()
@@ -568,6 +606,9 @@ func runWindowScreenshot(path: String, appName: String?) throws -> [String: Any]
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         let message = String(data: data, encoding: .utf8) ?? "screencapture failed"
         throw HelperError(message: message.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    guard let size=(try FileManager.default.attributesOfItem(atPath:path)[.size]) as? NSNumber,size.int64Value>0 else {
+        throw HelperError(message:"DESKTOP_CAPTURE_ARTIFACT_MISSING")
     }
     return [
         "path": path,
@@ -978,23 +1019,19 @@ func handle(_ request: [String: Any]) throws -> Any {
         return helperStatus()
 
     case "frontmost_app":
-        guard let app=NSWorkspace.shared.frontmostApplication else {throw HelperError(message:"DESKTOP_FOREGROUND_UNAVAILABLE")}
-        return ["app":app.localizedName ?? "","bundleIdentifier":app.bundleIdentifier ?? "",
-                "pid":app.processIdentifier,"process_start":processStart(app) ?? ""]
-
+        return try frontmostIdentity()
     case "open_app":
         guard let name=getString(args,"app_name"),!name.isEmpty else {throw HelperError(message:"DESKTOP_INVALID_APP_NAME")}
         try launchApp(name)
         for _ in 0..<20 {
-            if let app=NSWorkspace.shared.frontmostApplication,
-               app.localizedName?.caseInsensitiveCompare(name) == .orderedSame ||
-               app.bundleIdentifier?.caseInsensitiveCompare(name) == .orderedSame {
-                return ["app":app.localizedName ?? name,"pid":app.processIdentifier,"activated":true,"dispatched":true]
+            let observed=try frontmostIdentity()
+            let matches=[getString(observed,"app"),getString(observed,"bundleIdentifier")].compactMap{$0}.contains{ $0.caseInsensitiveCompare(name) == .orderedSame }
+            if matches && (observed["foregroundWindowVerified"] as? Bool)==true {
+                return ["app":name,"activated":true,"dispatched":true,"observed":observed]
             }
             usleep(50_000)
         }
         return ["app":name,"activated":false,"dispatched":true,"outcome":"activation-unverified"]
-
     case "window_refs":
         return try nativeWindowReferences(getString(args,"app_name"))
 

@@ -86,3 +86,30 @@ positive input testing requires an explicitly authorized foreground test session
 Neither test is a production MCP acceptance.
 Installing/re-signing the Mac app may require local TCC consent; never change TCC
 database or bypass Windows local consent. Keep live Helper until safe release.
+
+## Verified capture artifact (2026-12-13 regression)
+Capture and OCR require a new authorized .png path. Capture into a unique
+empty private staging directory on the destination filesystem. Refuse existing
+output rather than overwrite it. Validate PNG signature, chunk CRCs, bounded
+dimensions and decompressed scanline length, then publish via exclusive hard
+link (filesystems without this capability fail closed). Observation reopens the
+published file, verifies its digest/size/dimensions and only then emits ready
+with screenshot evidence. Runtime reports captureVerified only when its
+independent Verifier receipt is verified. An artifact may be valid at observation
+time and subsequently change: clients compare digest again before delivery.
+Capture provenance here means a newly produced file from the invoked native
+helper, not a cryptographic attestation of the visible application content.
+Interlaced PNG and layouts outside the bounded parser are rejected. A requested
+region is in platform desktop units; verified pixel dimensions are actual image
+dimensions, not a guarantee of mixed-DPI coordinate mapping.
+The catalog projects the execution Zod schema as JSON Schema for desktop ops
+(pointer gesture discriminant is supplied by its op), and exposes contract and
+capture result/error details. Refined constraints still apply at Runtime.
+Foreground activation is independently verified with exact app/bundle identity
+and observed window. Mac nested helpers may be associated using enclosing
+canonical app bundle paths; if there is no matching visible foreground window,
+return unverified. Windows must verify the foreground HWND; title-only aliases
+are not sufficient for verified activation.
+Run scripts/verify-desktop-capture-artifact.ts in isolated test state: 100 generated
+PNG artifact transactions with distinct digests and injected missing, corrupt,
+stale, mismatched and replaced artifacts. These are NOT 100 OS screenshots.

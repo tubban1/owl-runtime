@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { zodToJsonSchema } from "zod-to-json-schema";
 import {
   normalizeProcessOutputTailChars,
   processOutputTailCharsInput,
@@ -655,7 +656,7 @@ const actions = {
   "desktop.screenshot": {
     provider: "desktop",
     description: "Save a local desktop screenshot when supported by the device.",
-    schema: z.object({ path: z.string() }),
+    schema: z.object({ path: z.string().min(1).regex(/\.png$/i) }).strict(),
     run: ({ path }: any) => desktopProvider.screenshot(path),
   },
   "desktop.screenshot_window": {
@@ -663,7 +664,7 @@ const actions = {
     description:
       "Capture a specific application's main macOS window without bringing it to the foreground. Requires OWL LAB Helper.",
     schema: z.object({
-      path: z.string(),
+      path: z.string().min(1).regex(/\.png$/i),
       app_name: z.string().min(1).optional(),
     }),
     run: ({ path, app_name }: any) =>
@@ -674,7 +675,7 @@ const actions = {
     description:
       "Capture and OCR a specific application's main macOS window without bringing it to the foreground. Requires OWL LAB Helper.",
     schema: z.object({
-      path: z.string(),
+      path: z.string().min(1).regex(/\.png$/i),
       app_name: z.string().min(1).optional(),
       languages: z.array(z.string().min(2)).max(8).optional(),
     }),
@@ -730,7 +731,7 @@ const actions = {
     provider: "desktop",
     description: "Capture a rectangular local desktop screen region.",
     schema: z.object({
-      path: z.string(),
+      path: z.string().min(1).regex(/\.png$/i),
       x: z.number().finite().min(-1000000).max(1000000),
       y: z.number().finite().min(-1000000).max(1000000),
       width: z.number().positive().max(100000),
@@ -869,6 +870,14 @@ export function getRouterCatalog() {
   });
 }
 
+// Same schema as execution, not a second handwritten schema registry.
+export function routedActionInputSchema(action:string,op?:string){
+  const schema=definitionFor(action).schema;
+  const selected=action==="desktop.pointer_gesture"&&op?desktopGestureSchema.options.find(x=>x.shape.kind.value===op):undefined;
+  const json=zodToJsonSchema(selected?(selected as z.AnyZodObject).omit({kind:true}):schema,{$refStrategy:"none"});
+  // Gesture kind is derived by the L1 route, not supplied by the caller.
+  return json;
+}
 export function validateRoutedAction(action: string, args: unknown) {
   const definition = definitionFor(action);
   const parsed = definition.schema.parse(args ?? {});
@@ -994,7 +1003,9 @@ export async function executeRoutedAction(
     approval,
     observation,
     verification,
-    result: executed.result,
+    result: action==="desktop.open_app"?{...(executed.result as object),activated:verification?.status==="verified"}:
+      ["desktop.screenshot","desktop.screenshot_region","desktop.screenshot_window","desktop.ocr_window"].includes(action)
+        ?{...(executed.result as object),captureVerified:verification?.status==="verified"}:executed.result,
   };
   } finally {
     if (lifecycleMutation) runtimeLifecycle.endMutation(lifecycleMutation.id);

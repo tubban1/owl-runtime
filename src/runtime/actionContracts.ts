@@ -219,6 +219,10 @@ export function getActionContract(action: string, args: unknown = {}): ActionCon
     };
   }
 
+  if (["desktop.screenshot","desktop.screenshot_region","desktop.screenshot_window","desktop.ocr_window"].includes(action)) {
+    return {...SAFE_READ,idempotent:false,retryPolicy:"manual",requiresVerification:true,
+      sideEffects:["capture_artifact_write"],resources:[resource("desktop.focus","shared"),...pathResource(args,"path","exclusive")]};
+  }
   if ([
     "desktop.frontmost_app",
     "desktop.window_bounds",
@@ -258,8 +262,9 @@ export function getActionContract(action: string, args: unknown = {}): ActionCon
   if (action === "desktop.open_app") {
     return {
       ...STATE_CHANGE,
-      idempotent: true,
-      retryPolicy: "automatic",
+      idempotent: false,
+      retryPolicy: "manual",
+      requiresVerification:true,
       sideEffects: ["window_focus"],
       resources: [resource("desktop.focus", "exclusive")],
     };

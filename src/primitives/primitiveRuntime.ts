@@ -1,8 +1,10 @@
 import {
   executeRoutedAction,
   validateRoutedAction,
+  routedActionInputSchema,
 } from "../router/actionRouter.js";
 
+import {getActionContract,summarizeActionContract} from "../runtime/actionContracts.js";
 import { desktopContractsFor } from "../providers/desktopOperationCapabilities.js";
 
 type JsonObject = Record<string, unknown>;
@@ -569,7 +571,14 @@ function primitiveMetadata(definition: PrimitiveDefinition) {
 export function getPrimitiveCatalog() {
   const canonical = definitions.map((definition) => {
     const { route: _route, ...catalogDefinition } = definition;
-    const operationContracts=desktopContractsFor(definition.id);
+    const operationContracts=desktopContractsFor(definition.id).map(c=>{
+      const routed=definition.route(c.op,{});
+      const inputSchema=routedActionInputSchema(routed.action,c.op);
+      const capture=["desktop.screenshot","desktop.screenshot_region","desktop.screenshot_window","desktop.ocr_window"].includes(routed.action);
+      return {...c,inputSchema,executionContract:summarizeActionContract(getActionContract(routed.action)),
+        ...(capture?{resultDescription:"Verified PNG artifact: path, captureId, pixelWidth, pixelHeight, bytes, SHA-256, mimeType; OCR also returns observations and text.",errors:["DESKTOP_CAPTURE_OUTPUT_EXISTS","DESKTOP_CAPTURE_ARTIFACT_MISSING","DESKTOP_CAPTURE_INVALID_PNG","DESKTOP_CAPTURE_ARTIFACT_CHANGED"],recovery:"Use a new authorized .png path. Do not replay automatically; inspect the artifact and verification receipt. MCP image projection is separate."}:{}),
+      };
+    });
     return {
       ...primitiveMetadata(definition),
       ...catalogDefinition,

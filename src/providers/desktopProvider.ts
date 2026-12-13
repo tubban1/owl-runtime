@@ -9,7 +9,7 @@ import net from "node:net";
 import { fileURLToPath } from "node:url";
 import { envFlag } from "../security/capabilities.js";
 import { windowsGuiAction, windowsGuiModeStatus } from "./windowsGuiHelper.js";
-import { assertAllowedTargetPath } from "../security/pathGuard.js";
+import { captureDesktopArtifact } from "./desktopCaptureArtifact.js";
 import type { ComputerProvider, ProviderStatus } from "./types.js";
 import type {DesktopClickOptions,DesktopGesture} from "./desktopGestureContract.js";
 import {issueNativeWindowReferences,validateNativeWindowReference} from "./nativeWindowReferences.js";
@@ -560,75 +560,23 @@ class DesktopProvider implements ComputerProvider {
 
   async screenshot(outputPath:string) {
     requireDesktopEnabled();
-    const safePath=await assertAllowedTargetPath(outputPath);
-    await fs.mkdir(path.dirname(safePath),{recursive:true});
-    return helperRequest("screenshot",{path:safePath},{timeoutMs:30_000});
+    return captureDesktopArtifact(outputPath,p=>helperRequest("screenshot",{path:p},{timeoutMs:30_000}));
   }
-
-  async screenshotWindow(outputPath: string, appName?: string) {
+  async screenshotWindow(outputPath:string,appName?:string) {
     requireDesktopEnabled();
-    const safePath = await assertAllowedTargetPath(outputPath);
-    await fs.mkdir(path.dirname(safePath), { recursive: true });
-
-    if (helperMode() === "disabled" || !(await helperInstalled())) {
-      throw new Error(
-        "Background window capture requires OWL LAB Helper. Install/update it with scripts/install-macos-helper.sh.",
-      );
-    }
-
-    return await helperRequest(
-      "screenshot_window",
-      {
-        path: safePath,
-        ...(appName?.trim() ? { app_name: appName.trim() } : {}),
-      },
-      { timeoutMs: 30_000 },
-    );
+    return captureDesktopArtifact(outputPath,p=>helperRequest("screenshot_window",{path:p,app_name:appName},{timeoutMs:30_000}));
   }
-
-  async ocrWindow(
-    outputPath: string,
-    appName?: string,
-    languages: string[] = [],
-  ) {
+  async ocrWindow(outputPath:string,appName?:string,languages:string[]=[]){
     requireDesktopEnabled();
-    const safePath = await assertAllowedTargetPath(outputPath);
-    await fs.mkdir(path.dirname(safePath), { recursive: true });
-
-    if (helperMode() === "disabled" || !(await helperInstalled())) {
-      throw new Error(
-        "Background window OCR requires OWL LAB Helper. Install/update it with scripts/install-macos-helper.sh.",
-      );
-    }
-
-    return await helperRequest(
-      "ocr_window",
-      {
-        path: safePath,
-        ...(appName?.trim() ? { app_name: appName.trim() } : {}),
-        languages: languages.slice(0, 8),
-      },
-      { timeoutMs: 45_000 },
-    );
+    return captureDesktopArtifact(outputPath,p=>helperRequest("ocr_window",{path:p,app_name:appName,languages:languages.slice(0,8)},{timeoutMs:45_000}));
   }
-
-  async screenshotRegion(
-    outputPath: string,
-    x: number,
-    y: number,
-    width: number,
-    height: number,
-  ) {
+  async screenshotRegion(outputPath:string,x:number,y:number,width:number,height:number){
     requireDesktopEnabled();
-    const values = [x, y, width, height].map((value) => Math.round(value));
-    if (values.some((value) => !Number.isFinite(value)) || width <= 0 || height <= 0) {
-      throw new Error("Invalid screenshot region.");
-    }
-
-    const safePath = await assertAllowedTargetPath(outputPath);
-    await fs.mkdir(path.dirname(safePath), { recursive: true });
-    return helperRequest("screenshot_region",{path:safePath,x:values[0],y:values[1],width:values[2],height:values[3]},{timeoutMs:30_000});
+    const values=[x,y,width,height].map(Math.round);
+    if(!values.every(Number.isFinite)||values[2]<=0||values[3]<=0)throw Error("DESKTOP_CAPTURE_INVALID_REGION");
+    return captureDesktopArtifact(outputPath,p=>helperRequest("screenshot_region",{path:p,x:values[0],y:values[1],width:values[2],height:values[3]},{timeoutMs:30_000}));
   }
+
 }
 
 
@@ -737,28 +685,18 @@ class WindowsDesktopProvider extends DesktopProvider {
   ) {
     return windowsGuiAction("key", { key, modifiers });
   }
-  override async screenshot(outputPath: string) {
-    const safePath = await assertAllowedTargetPath(outputPath);
-    await fs.mkdir(path.dirname(safePath), { recursive: true });
-    return windowsGuiAction("screenshot", { path: safePath });
+  override async screenshot(outputPath:string) {
+    return captureDesktopArtifact(outputPath,p=>windowsGuiAction("screenshot",{path:p}));
   }
-  override async screenshotRegion(
-    outputPath: string, x: number, y: number, width: number, height: number,
-  ) {
-    const region = [x, y, width, height].map(Math.round);
-    if (!region.every(Number.isFinite) || region[2] <= 0 || region[3] <= 0)
-      throw Error("WINDOWS_GUI_INVALID_REGION");
-    const safePath = await assertAllowedTargetPath(outputPath);
-    await fs.mkdir(path.dirname(safePath), { recursive: true });
-    return windowsGuiAction("screenshot_region", {
-      path: safePath, x: region[0], y: region[1],
-      width: region[2], height: region[3],
-    });
+  override async screenshotRegion(outputPath:string,x:number,y:number,width:number,height:number){
+    const region=[x,y,width,height].map(Math.round);
+    if(!region.every(Number.isFinite)||region[2]<=0||region[3]<=0)throw Error("WINDOWS_GUI_INVALID_REGION");
+    return captureDesktopArtifact(outputPath,p=>windowsGuiAction("screenshot_region",{path:p,x:region[0],y:region[1],width:region[2],height:region[3]}));
   }
-  override async screenshotWindow(_outputPath: string, _appName?: string) {
+  override async screenshotWindow(_outputPath: string, _appName?: string):Promise<never> {
     throw Error("WINDOWS_GUI_BACKGROUND_WINDOW_CAPTURE_NOT_AVAILABLE");
   }
-  override async ocrWindow(_outputPath: string, _appName?: string, _languages: string[] = []) {
+  override async ocrWindow(_outputPath: string, _appName?: string, _languages: string[] = []):Promise<never> {
     throw Error("WINDOWS_GUI_NATIVE_OCR_NOT_AVAILABLE");
   }
   override async clipboardInfo() { return windowsGuiAction("clipboard_info"); }
