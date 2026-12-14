@@ -27,6 +27,12 @@ jobs:
         env:
           OWL_RUNTIME_MODE: test
           OWL_RUNTIME_ACCESS_MODE: compat
+      - run: npx tsx scripts/verify-workspace-nas-isolation.ts
+        env:
+          OWL_RUNTIME_MODE: test
+      - run: npx tsx scripts/verify-workspace-project-roots.ts
+        env:
+          OWL_RUNTIME_MODE: test
       - run: npx tsx scripts/verify-native-desktop-contract.ts
         env:
           OWL_RUNTIME_MODE: test
@@ -64,6 +70,12 @@ jobs:
         env:
           OWL_RUNTIME_MODE: test
           OWL_RUNTIME_ACCESS_MODE: compat
+      - run: npx tsx scripts/verify-workspace-nas-isolation.ts
+        env:
+          OWL_RUNTIME_MODE: test
+      - run: npx tsx scripts/verify-workspace-project-roots.ts
+        env:
+          OWL_RUNTIME_MODE: test
       - run: npx tsx scripts/verify-native-desktop-contract.ts
         env:
           OWL_RUNTIME_MODE: test
