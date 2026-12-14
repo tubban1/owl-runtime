@@ -77,17 +77,27 @@ function inside(child: string, parent: string): boolean {
 
 async function closestAllowedRoot(candidate: string): Promise<string | null> {
   const absolute = path.resolve(candidate);
-  const roots = await Promise.all(
-    configuredRoots().map(async (root) => ({
-      configured: path.resolve(root),
-      real: await fs.realpath(root).catch(() => path.resolve(root)),
-    })),
-  );
-
-  const matches = roots.filter(
-    ({ configured, real }) =>
-      inside(absolute, configured) || inside(absolute, real),
-  );
+  // Resolve the candidate's existing ancestor once; configured roots that
+  // cannot lexically contain it do not belong on the common local hot path.
+  // Access authorization remains the responsibility of pathGuard.
+  const canonical = await fs.realpath(await nearestExistingPath(absolute))
+    .catch(() => absolute);
+  const roots = configuredRoots().map(root => path.resolve(root));
+  const near = roots.filter(root => inside(absolute, root) || inside(canonical, root));
+  const far = roots.filter(root => !near.includes(root));
+  async function matchingRoots(group: string[]) {
+    const resolved = await Promise.all(group.map(async configured => ({
+      configured,
+      real: await fs.realpath(configured).catch(() => null),
+    })));
+    return resolved.filter((entry): entry is {configured: string; real: string} =>
+      entry.real !== null &&
+      (inside(absolute, entry.configured) || inside(canonical, entry.real)));
+  }
+  // As in pathGuard, prioritize directly relevant roots; only resolve aliases
+  // in other roots when no directly applicable root exists.
+  const matches = await matchingRoots(near);
+  if (matches.length === 0) matches.push(...await matchingRoots(far));
   if (matches.length === 0) return null;
   matches.sort((a, b) => b.real.length - a.real.length);
   return matches[0]!.real;
